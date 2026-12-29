@@ -40,8 +40,12 @@ mobility domain and initial fast transition elements in
 `assocresp_elements`. The R0KH-ID and R1KH-ID must match the AP's
 `nas_identifier` and `r1_key_holder`. These are identifiers, not keys.
 An FT reassociation requires a fresh response with the target's MIC
-and wrapped keys. The device AP SME path cannot provide that response,
-so `roam` returns `EOPNOTSUPP` and keeps the current link.
+and wrapped keys. Use `features=ap_mlme` on the target radio so hostapd
+can generate it. Omit the static `assocresp_elements` on this AP.
+The test blocks EAPOL in both directions during the transition and checks
+FT authentication, hostapd authorization, OWD's BSSID and traffic.
+An FT roam to a device AP SME radio returns `EOPNOTSUPP` and keeps the
+current link.
 
 A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
@@ -238,6 +242,9 @@ or repeated options cause the command to fail.
 - `features=ap_mlme` lets hostapd handle AP management frames. This
   applies to the AP radio only. The station still uses FullMAC CONNECT.
   Hostapd can subscribe to neighboring beacons on its channel.
+  For over-the-air FT use a single FT-PSK AKM, CCMP, no PMF,
+  `ft_psk_generate_local=1` and `ft_over_ds=0` in the same mobility
+  domain. The optional `roam` delay is for device AP SME only.
 - `iftype_disable` accepts `station`, `ap`, `adhoc`, `p2p_device`, `p2p_client`, `p2p_go`
   and `mesh_point`. Disabling an unsupported mode has no effect. The
   initial interface uses the first remaining mode in the order station,

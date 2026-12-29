@@ -1,27 +1,32 @@
-def start_ft_ap(index: int, channel: int) -> None:
-    # With device AP SME hostapd passes only its extra association response
-    # IEs to the driver. Provide the initial MDIE and FTIE with the same key
-    # holder IDs used by the authenticator. Neither ID is the BSSID.
+def start_ft_ap(index: int, channel: int, *, ap_mlme: bool = False) -> None:
     nas = f"ft-nas-{index}".encode()
     r1kh = bytes.fromhex(f"0210203040{index:02x}")
-    mde = bytes.fromhex("3603123400")
-    fixed = bytes(2 + 16 + 32 + 32)  # MIC control, MIC and two nonces
-    body = fixed + b"\x01\x06" + r1kh + bytes([3, len(nas)]) + nas
-    fte = bytes([55, len(body)]) + body
-    start_ap(index, channel, prefix="ft-ap", ssid="vwifi-ft", key_mgmt="FT-PSK",
-             extra=f"""mobility_domain=1234
+    settings = f"""mobility_domain=1234
 nas_identifier={nas.decode()}
 r1_key_holder={r1kh.hex()}
 ft_over_ds=0
-ft_psk_generate_local=1
-assocresp_elements={(mde + fte).hex()}""")
+ft_psk_generate_local=1"""
+
+    # With device AP SME hostapd passes only its extra association response
+    # IEs to the driver. Provide the initial MDIE and FTIE with the same key
+    # holder IDs used by the authenticator. Neither ID is the BSSID.
+    if not ap_mlme:
+        mde = bytes.fromhex("3603123400")
+        fixed = bytes(2 + 16 + 32 + 32)  # MIC control, MIC and two nonces
+        body = fixed + b"\x01\x06" + r1kh + bytes([3, len(nas)]) + nas
+        fte = bytes([55, len(body)]) + body
+        settings += f"\nassocresp_elements={(mde + fte).hex()}"
+    start_ap(index, channel, prefix="ft-ap", ssid="vwifi-ft", key_mgmt="FT-PSK",
+             extra=settings)
 
 
-with subtest("Offload the initial FT-PSK four-way handshake"):
+with subtest("Offload the initial FT-PSK handshake and an over-the-air FT roam"):
     machine.succeed("insmod /etc/vwifi.ko station=0")
     control(f"add ft-ap0 {ap0}")
     control(f"add ft-sta {sta_mac} features=fw_roam,psk_offload")
     control(f"add ft-ap2 {ap2}")
+    ft_target = "00:76:77:33:00:00"
+    control(f"add ft-ap3 {ft_target} features=ap_mlme")
     station_path = station_object_path()
     try:
         for index, channel in ((0, 1), (2, 6)):
@@ -29,6 +34,8 @@ with subtest("Offload the initial FT-PSK four-way handshake"):
             machine.succeed(f"ip netns add {name}",
                             f"iw phy {name} set netns name {name}")
             start_ft_ap(index, channel)
+        machine.succeed("ip netns add ft-ap3", "iw phy ft-ap3 set netns name ft-ap3",
+                        "systemd-run --unit=ft-events iw event")
         control("filter ft-ap2 ft-sta 0 -1")
         machine.succeed("systemctl start owd")
         wait("iwctl station vw1 show")
@@ -40,7 +47,7 @@ with subtest("Offload the initial FT-PSK four-way handshake"):
         machine.succeed(f"hostapd_cli -i vw0 sta {sta_mac} | grep 'AKMSuiteSelector=00-0f-ac-4'",
                         "journalctl -u ft-ap0 | grep 'pairwise key handshake completed'")
 
-        # Firmware cannot yet complete FT reassociation with AP SME. It
+        # Device AP SME cannot supply a signed reassociation response. It
         # must neither notify a successful roam nor tear down the old link.
         control("filter ft-ap2 ft-sta 0 0")
         error = machine.fail(f"bash -c 'echo roam ft-sta {ap2} > {ctl}' 2>&1")
@@ -56,10 +63,23 @@ with subtest("Offload the initial FT-PSK four-way handshake"):
         connected(2, ap2, 2437)
         machine.succeed(f"hostapd_cli -i vw2 sta {sta_mac} | grep 'AKMSuiteSelector=00-0f-ac-4'",
                         "journalctl -u ft-ap2 | grep 'pairwise key handshake completed'")
-        machine.succeed("iwctl station vw1 disconnect", "systemctl stop owd ft-ap2",
-                        "ip netns del ft-ap0", "ip netns del ft-ap2", "rmmod vwifi")
+        # The target runs hostapd's MLME. Require FT authentication and
+        # reassociation to succeed without another EAPOL exchange.
+        start_ft_ap(3, 11, ap_mlme=True)
+        control("filter ft-sta ft-ap3 0x888e -1")
+        control("filter ft-ap3 ft-sta 0x888e -1")
+        control(f"roam ft-sta {ft_target}")
+        connected(3, ft_target, 2462)
+        machine.succeed(f"hostapd_cli -i vw3 sta {sta_mac} | grep -x 'auth_alg=2'",
+                        f"hostapd_cli -i vw3 sta {sta_mac} | grep 'AKMSuiteSelector=00-0f-ac-4'",
+                        f"journalctl -u ft-events | grep 'vw1 .*roamed to {ft_target}'",
+                        "journalctl -u owd -I | grep 'old: fw-roaming, new: connected'")
+        machine.fail(f"ip netns exec ft-ap2 iw dev vw2 station get {sta_mac}")
+        machine.succeed("iwctl station vw1 disconnect", "systemctl stop owd ft-ap2 ft-ap3 ft-events",
+                        "ip netns del ft-ap0", "ip netns del ft-ap2", "ip netns del ft-ap3",
+                        "rmmod vwifi")
         machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
     except Exception:
-        print(machine.execute("journalctl -b -u owd -u ft-ap0 -u ft-ap2; "
+        print(machine.execute("journalctl -b -u owd -u ft-ap0 -u ft-ap2 -u ft-ap3 -u ft-events; "
                               "iw dev; iw dev vw1 link; dmesg | tail -40")[1])
         raise
