@@ -446,6 +446,17 @@ static struct vwifi_vif *wiphy_get_vwifi_vif(struct wiphy *wiphy)
     return vif;
 }
 
+/* Since 7.1 cfg80211 uses wireless_dev for station and key operations. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+typedef struct wireless_dev vwifi_sta_dev;
+#define vwifi_sta_device(vif) (&(vif)->wdev)
+#define vwifi_sta_vif(dev) wdev_get_vwifi_vif(dev)
+#else
+typedef struct net_device vwifi_sta_dev;
+#define vwifi_sta_device(vif) ((vif)->ndev)
+#define vwifi_sta_vif(dev) ndev_get_vwifi_vif(dev)
+#endif
+
 static inline u32 vwifi_mac_to_32(const u8 *mac)
 {
     u32 h = 3323198485U;
@@ -1145,7 +1156,7 @@ static void vwifi_connect_routine(struct work_struct *w)
              * command NL80211_CMD_NEW_STATION for latter processing
              * (e.g. 4-way handshake).
              */
-            cfg80211_new_sta(ap->ndev, vif->ndev->dev_addr, sinfo, GFP_KERNEL);
+            cfg80211_new_sta(vwifi_sta_device(ap), vif->ndev->dev_addr, sinfo, GFP_KERNEL);
 
             mutex_unlock(&ap->lock);
 
@@ -1219,7 +1230,7 @@ static void vwifi_disconnect_routine(struct work_struct *w)
         }
 
         if (vif->ap->ap_enabled && !list_empty(&vif->bss_list)) {
-            cfg80211_del_sta(vif->ap->ndev, vif->ndev->dev_addr, GFP_KERNEL);
+            cfg80211_del_sta(vwifi_sta_device(vif->ap), vif->ndev->dev_addr, GFP_KERNEL);
             list_del(&vif->bss_list);
         }
 
@@ -1340,14 +1351,14 @@ static int vwifi_disconnect(struct wiphy *wiphy,
  * This callback is invoked when the rtnl lock has been acquired.
  */
 static int vwifi_get_station(struct wiphy *wiphy,
-                             struct net_device *dev,
+                             vwifi_sta_dev *dev,
                              const u8 *mac,
                              struct station_info *sinfo)
 {
-    struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
+    struct vwifi_vif *vif = vwifi_sta_vif(dev);
 
     bool found_sta = false;
-    switch (dev->ieee80211_ptr->iftype) {
+    switch (vif->wdev.iftype) {
     case NL80211_IFTYPE_AP:;
         struct vwifi_vif *sta_vif = NULL;
         list_for_each_entry (sta_vif, &vif->bss_list, bss_list) {
@@ -1365,7 +1376,7 @@ static int vwifi_get_station(struct wiphy *wiphy,
         break;
     default:
         pr_info("vwifi: invalid interface type %u\n",
-                dev->ieee80211_ptr->iftype);
+                vif->wdev.iftype);
         return -EINVAL;
     }
 
@@ -1439,12 +1450,12 @@ static int vwifi_get_station(struct wiphy *wiphy,
 
 /* dump station callback -- resume dump at index @idx */
 static int vwifi_dump_station(struct wiphy *wiphy,
-                              struct net_device *dev,
+                              vwifi_sta_dev *dev,
                               int idx,
                               u8 *mac,
                               struct station_info *sinfo)
 {
-    struct vwifi_vif *ap_vif = ndev_get_vwifi_vif(dev);
+    struct vwifi_vif *ap_vif = vwifi_sta_vif(dev);
 
     pr_info("Dump station at the idx %d\n", idx);
 
@@ -1825,7 +1836,7 @@ static int vwifi_change_beacon(struct wiphy *wiphy,
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 static int vwifi_add_key(struct wiphy *wiphy,
-                         struct net_device *ndev,
+                         vwifi_sta_dev *ndev,
                          int link_id,
                          u8 key_idx,
                          bool pairwise,
@@ -1833,7 +1844,7 @@ static int vwifi_add_key(struct wiphy *wiphy,
                          struct key_params *params)
 #else
 static int vwifi_add_key(struct wiphy *wiphy,
-                         struct net_device *ndev,
+                         vwifi_sta_dev *ndev,
                          u8 key_idx,
                          bool pairwise,
                          const u8 *mac_addr,
@@ -1845,14 +1856,14 @@ static int vwifi_add_key(struct wiphy *wiphy,
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 static int vwifi_del_key(struct wiphy *wiphy,
-                         struct net_device *ndev,
+                         vwifi_sta_dev *ndev,
                          int link_id,
                          u8 key_idx,
                          bool pairwise,
                          const u8 *mac_addr)
 #else
 static int vwifi_del_key(struct wiphy *wiphy,
-                         struct net_device *ndev,
+                         vwifi_sta_dev *ndev,
                          u8 key_idx,
                          bool pairwise,
                          const u8 *mac_addr)
@@ -1886,11 +1897,11 @@ static void vwifi_virtio_sta_entry_response(struct vwifi_vif *vif,
                                             const u8 *sta);
 
 static int vwifi_change_station(struct wiphy *wiphy,
-                                struct net_device *ndev,
+                                vwifi_sta_dev *ndev,
                                 const u8 *mac,
                                 struct station_parameters *params)
 {
-    struct vwifi_vif *vif = ndev_get_vwifi_vif(ndev);
+    struct vwifi_vif *vif = vwifi_sta_vif(ndev);
     struct bss_sta_entry *sta_entry;
     unsigned long flags;
     u32 key;
@@ -2767,7 +2778,7 @@ static void vwifi_virtio_mgmt_rx_disconnect(
 
         mutex_unlock(&vif->lock);
     } else if (vif->wdev.iftype == NL80211_IFTYPE_AP) {
-        cfg80211_del_sta(vif->ndev, src, GFP_KERNEL);
+        cfg80211_del_sta(vwifi_sta_device(vif), src, GFP_KERNEL);
 
         mutex_lock(&vif->bss_sta_table_lock);
 
@@ -2903,7 +2914,7 @@ static void vwifi_virtio_mgmt_rx_connect_request(
      * command NL80211_CMD_NEW_STATION for latter processing
      * (e.g. 4-way handshake).
      */
-    cfg80211_new_sta(vif->ndev, src, sinfo, GFP_KERNEL);
+    cfg80211_new_sta(vwifi_sta_device(vif), src, sinfo, GFP_KERNEL);
 
 out_free_sinfo:
     kfree(sinfo);
