@@ -1,7 +1,7 @@
 TARGET_MODULE := vwifi
 obj-m := $(TARGET_MODULE).o
 
-ccflags-y := -std=gnu99 -Wno-declaration-after-statement
+ccflags-y := -Wno-declaration-after-statement
 KDIR ?= /lib/modules/$(shell uname -r)/build
 GIT_HOOKS := .git/hooks/applied
 
@@ -11,7 +11,7 @@ kmod:
 	$(MAKE) -C $(KDIR) M=$(shell pwd) modules
 
 vwifi-tool: vwifi-tool.c
-	$(CC) $(ccflags-y) -o $@ $<
+	$(CC) -std=gnu99 -o $@ $<
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(shell pwd) clean

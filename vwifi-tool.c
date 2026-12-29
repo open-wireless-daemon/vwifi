@@ -120,8 +120,7 @@ bool denylist_send(char *denylist)
 int main(int argc, char *argv[])
 {
     /* Get opt arguments from command line to configure denylist */
-    char *dest[MAX_DENYLIST_PAIR], *src[MAX_DENYLIST_PAIR],
-        denylist_pair[MAX_DENYLIST_PAIR][LINE_LENGTH];
+    char *dest[MAX_DENYLIST_PAIR], *src[MAX_DENYLIST_PAIR];
     int denylist_len = 0, dest_len = 0, src_len = 0, clear = 0;
     int c;
 
