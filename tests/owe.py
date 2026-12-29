@@ -31,8 +31,28 @@ EOF""")
         wait(f"hostapd_cli -p /run/owe -i vw0 sta {client_mac} | grep AUTHORIZED")
         machine.succeed("ip addr add 192.0.2.10/24 dev vw1",
                         "ping -I vw1 -c 1 -W 2 192.0.2.1", "iwctl station vw1 disconnect")
+        with subtest("Stopping the AP cancels an unanswered OWE request"):
+            wait("iwctl station vw1 show | grep -E 'State +disconnected'")
+            ap_pid = machine.succeed("systemctl show --value -p MainPID owe-ap").strip()
+            machine.succeed("systemctl kill -s SIGSTOP owe-ap")
+            try:
+                wait(f"grep -E '^State:.*T' /proc/{ap_pid}/status")
+                machine.succeed("systemd-run --unit=owe-pending "
+                                "/run/current-system/sw/bin/iwctl station vw1 connect vwifi-owe")
+                wait("iwctl station vw1 show | grep -E 'State +connecting'")
+                machine.succeed("ip -n owe link set vw0 down")
+                # AP shutdown should fail the request before the 5 s driver timeout.
+                machine.wait_until_succeeds("systemctl is-failed --quiet owe-pending",
+                                            timeout=timedelta(seconds=2))
+                wait("iwctl station vw1 show | grep -E 'State +disconnected'")
+                machine.succeed("iw dev vw1 link | grep 'Not connected'")
+            finally:
+                machine.succeed("systemctl kill -s SIGCONT owe-ap")
+            # The third DH request was queued while hostapd was stopped.
+            wait("test $(journalctl -u owe-ap | grep -c 'nl80211: DH event - peer') -ge 3")
+            machine.succeed("systemctl reset-failed owe-pending")
     except Exception:
-        print(machine.execute("journalctl -b -u owd -u owe-ap; iw dev; dmesg | tail -40")[1])
+        print(machine.execute("journalctl -b -u owd -u owe-ap -u owe-pending; iw dev; dmesg | tail -40")[1])
         raise
     machine.succeed("systemctl stop owd owe-ap", "ip netns del owe", "rmmod vwifi")
     machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
