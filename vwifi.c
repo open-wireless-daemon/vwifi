@@ -102,6 +102,10 @@ struct vwifi_vif {
             unsigned long conn_time;
             unsigned long active_time; /**< last tx/rx time (in jiffies) */
             u16 disconnect_reason_code;
+            struct work_struct cqm_work;
+            s32 cqm_low, cqm_high, cqm_last;
+            u32 cqm_hyst;
+            bool cqm_range;
 
             struct timer_list scan_timeout;
             struct work_struct ws_connect, ws_disconnect;
@@ -497,6 +501,152 @@ static inline s32 rand_int_smooth(s32 low, s32 up, s32 seed)
     return result;
 }
 
+/* Overrides follow radios through interface renames and namespace moves.
+ * Hold vif_list_lock when accessing this list or association state.
+ */
+struct vwifi_signal_override {
+    struct list_head list;
+    struct vwifi_vif *sta, *ap;
+    int dbm;
+};
+
+static LIST_HEAD(vwifi_signals);
+
+static struct vwifi_signal_override *vwifi_find_signal(struct vwifi_vif *sta,
+                                                       struct vwifi_vif *ap)
+{
+    struct vwifi_signal_override *entry;
+
+    list_for_each_entry (entry, &vwifi_signals, list) {
+        if (entry->sta == sta && entry->ap == ap)
+            return entry;
+    }
+    return NULL;
+}
+
+static int vwifi_signal(struct vwifi_vif *sta, struct vwifi_vif *ap)
+{
+    struct vwifi_signal_override *entry = vwifi_find_signal(sta, ap);
+
+    return entry ? entry->dbm : -50;
+}
+
+/* Older cfg80211 versions may synchronously reconfigure the range from
+ * cfg80211_cqm_rssi_notify(). Notify without holding vif_list_lock.
+ */
+static void vwifi_cqm_work(struct work_struct *work)
+{
+    struct vwifi_vif *sta = container_of(work, struct vwifi_vif, cqm_work);
+    enum nl80211_cqm_rssi_threshold_event event;
+    int dbm, last;
+
+    spin_lock_bh(&vif_list_lock);
+    if (!sta->ap || !sta->cqm_low)
+        goto out;
+
+    dbm = vwifi_signal(sta, sta->ap);
+    last = sta->cqm_last;
+    if (dbm < sta->cqm_low &&
+        (!last || (sta->cqm_range ? last >= sta->cqm_low
+                                  : dbm < (s64) last - sta->cqm_hyst)))
+        event = NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW;
+    else if (dbm > sta->cqm_high &&
+             (!last || (sta->cqm_range ? last <= sta->cqm_high
+                                       : dbm > (s64) last + sta->cqm_hyst)))
+        event = NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH;
+    else
+        goto out;
+
+    sta->cqm_last = dbm;
+    spin_unlock_bh(&vif_list_lock);
+    cfg80211_cqm_rssi_notify(sta->ndev, event, dbm, GFP_KERNEL);
+    return;
+
+out:
+    spin_unlock_bh(&vif_list_lock);
+}
+
+static void vwifi_check_cqm(struct vwifi_vif *sta)
+{
+    if (sta->ap && sta->cqm_low)
+        schedule_work(&sta->cqm_work);
+}
+
+static int vwifi_config_cqm(struct net_device *dev,
+                            s32 low,
+                            s32 high,
+                            u32 hyst,
+                            bool range)
+{
+    struct vwifi_vif *sta = ndev_get_vwifi_vif(dev);
+
+    if (READ_ONCE(vwifi_virtio_enabled))
+        return -EOPNOTSUPP;
+
+    spin_lock_bh(&vif_list_lock);
+    sta->cqm_low = low;
+    sta->cqm_high = high;
+    sta->cqm_hyst = hyst;
+    sta->cqm_range = range;
+    sta->cqm_last = 0;
+    vwifi_check_cqm(sta);
+    spin_unlock_bh(&vif_list_lock);
+    return 0;
+}
+
+static int vwifi_set_cqm_rssi_config(struct wiphy *wiphy,
+                                     struct net_device *dev,
+                                     s32 threshold,
+                                     u32 hyst)
+{
+    return vwifi_config_cqm(dev, threshold, threshold, hyst, false);
+}
+
+static int vwifi_set_cqm_rssi_range_config(struct wiphy *wiphy,
+                                           struct net_device *dev,
+                                           s32 low,
+                                           s32 high)
+{
+    return vwifi_config_cqm(dev, low, high, 0, true);
+}
+
+static int vwifi_set_signal(struct vwifi_vif *sta,
+                            struct vwifi_vif *ap,
+                            int dbm)
+{
+    struct vwifi_signal_override *entry;
+
+    if (sta == ap || dbm < -127 || dbm >= 0)
+        return -EINVAL;
+
+    entry = vwifi_find_signal(sta, ap);
+    if (!entry) {
+        entry = kmalloc(sizeof(*entry), GFP_ATOMIC);
+        if (!entry)
+            return -ENOMEM;
+        entry->sta = sta;
+        entry->ap = ap;
+        list_add(&entry->list, &vwifi_signals);
+    }
+
+    entry->dbm = dbm;
+    if (sta->ap == ap)
+        vwifi_check_cqm(sta);
+    return 0;
+}
+
+static void vwifi_remove_signals(struct vwifi_vif *vif)
+{
+    struct vwifi_signal_override *entry, *tmp;
+
+    list_for_each_entry_safe (entry, tmp, &vwifi_signals, list) {
+        if (entry->sta == vif || entry->ap == vif) {
+            list_del(&entry->list);
+            kfree(entry);
+        }
+    }
+}
+
 /* Preserve the other half of the template on partial beacon updates. */
 static int vwifi_set_beacon(struct vwifi_vif *vif,
                             const struct cfg80211_beacon_data *beacon)
@@ -540,7 +690,7 @@ static struct cfg80211_bss *vwifi_report_ap(struct vwifi_vif *sta,
     struct wiphy *wiphy = sta->wdev.wiphy;
     struct cfg80211_inform_bss data = {
         .chan = ieee80211_get_channel(wiphy, ap->channel->center_freq),
-        .signal = DBM_TO_MBM(-50),
+        .signal = DBM_TO_MBM(vwifi_signal(sta, ap)),
         .boottime_ns = ktime_get_boottime_ns(),
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
         .scan_width = NL80211_BSS_CHAN_WIDTH_20,
@@ -722,6 +872,7 @@ static int vwifi_ndo_stop(struct net_device *dev)
 
     netif_stop_queue(dev);
     vwifi_abort_scan(vif);
+    cancel_work_sync(&vif->cqm_work);
     return 0;
 }
 
@@ -952,6 +1103,7 @@ static void vwifi_unlink_sta(struct vwifi_vif *sta)
                      GFP_ATOMIC);
     list_del_init(&sta->bss_list);
     sta->ap = NULL;
+    sta->cqm_last = 0;
 }
 
 static void vwifi_disconnect_sta(struct vwifi_vif *sta, u16 reason, bool local)
@@ -1069,6 +1221,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
                              GFP_ATOMIC, NL80211_TIMEOUT_UNSPECIFIED);
     }
     vwifi_new_sta(sta);
+    vwifi_check_cqm(sta);
 out:
     spin_unlock_bh(&vif_list_lock);
     kfree(ie);
@@ -1221,7 +1374,7 @@ static int vwifi_get_station(struct wiphy *wiphy,
     sinfo->sta_flags.mask = BIT(NL80211_STA_FLAG_AUTHORIZED);
     if (authorized)
         sinfo->sta_flags.set = BIT(NL80211_STA_FLAG_AUTHORIZED);
-    sinfo->signal = -50;
+    sinfo->signal = vwifi_signal(sta, sta->ap);
     if (sta == vif) {
         sinfo->filled |= BIT_ULL(NL80211_STA_INFO_BEACON_SIGNAL_AVG) |
                          BIT_ULL(NL80211_STA_INFO_BSS_PARAM);
@@ -1362,6 +1515,7 @@ static int vwifi_interface_add(struct wiphy *wiphy)
     INIT_WORK(&vif->ws_disconnect, vwifi_disconnect_routine);
     INIT_WORK(&vif->ws_scan, vwifi_scan_routine);
     INIT_WORK(&vif->ws_scan_timeout, vwifi_scan_timeout_work);
+    INIT_WORK(&vif->cqm_work, vwifi_cqm_work);
 
     err = register_netdev(ndev);
     if (err) {
@@ -1689,7 +1843,9 @@ static void vwifi_delete_interface(struct vwifi_vif *vif)
 
     spin_lock_bh(&vif_list_lock);
     list_del(&vif->list);
+    vwifi_remove_signals(vif);
     spin_unlock_bh(&vif_list_lock);
+    cancel_work_sync(&vif->cqm_work);
 
     hash_for_each_safe (vif->bss_sta_table, bkt, tmp, sta_ent, node) {
         hash_del(&sta_ent->node);
@@ -1849,6 +2005,8 @@ static int vwifi_leave_ibss(struct wiphy *wiphy, struct net_device *ndev)
 static struct cfg80211_ops vwifi_cfg_ops = {
     .change_virtual_intf = vwifi_change_iface,
     .scan = vwifi_scan,
+    .set_cqm_rssi_config = vwifi_set_cqm_rssi_config,
+    .set_cqm_rssi_range_config = vwifi_set_cqm_rssi_range_config,
     .connect = vwifi_connect,
     .disconnect = vwifi_disconnect,
     .get_station = vwifi_get_station,
@@ -2029,6 +2187,7 @@ static int vwifi_add_radio(const char *name, const u8 *addr)
     wiphy->max_scan_ie_len = IE_MAX_LEN;
     wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
     wiphy->flags |= WIPHY_FLAG_NETNS_OK | WIPHY_FLAG_HAVE_AP_SME;
+    wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
     wiphy->cipher_suites = vwifi_cipher_suites;
     wiphy->n_cipher_suites = ARRAY_SIZE(vwifi_cipher_suites);
 
@@ -3027,7 +3186,10 @@ static struct virtio_driver virtio_vwifi = {
 /* Use wiphy names because interface names can repeat across namespaces. */
 static int vwifi_control(int argc, char **argv)
 {
+    struct vwifi_vif *vif, *peer = NULL;
     u8 mac[ETH_ALEN];
+    int value;
+    int err = -EINVAL;
 
     if (argc < 2)
         return -EINVAL;
@@ -3042,7 +3204,24 @@ static int vwifi_control(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[0], "del"))
         return vwifi_del_radio(argv[1]);
 
-    return -EINVAL;
+    vif = vwifi_find_radio(argv[1]);
+    if (!vif)
+        return -ENODEV;
+    if (argc == 4 && !strcmp(argv[0], "signal")) {
+        peer = vwifi_find_radio(argv[2]);
+        if (!peer)
+            return -ENODEV;
+    }
+
+    spin_lock_bh(&vif_list_lock);
+    if (peer) {
+        if (kstrtoint(argv[3], 10, &value))
+            goto out;
+        err = vwifi_set_signal(vif, peer, value);
+    }
+out:
+    spin_unlock_bh(&vif_list_lock);
+    return err;
 }
 
 static ssize_t vwifi_control_write(struct file *file,
