@@ -1177,6 +1177,7 @@ enum vwifi_mgmt_action {
 };
 
 enum vwifi_mgmt_path {
+    VWIFI_MGMT_TX_STATUS,
     VWIFI_MGMT_FRAME,
     VWIFI_MGMT_IMMEDIATE,
     VWIFI_MGMT_DEL_STA,
@@ -1284,7 +1285,7 @@ struct vwifi_mgmt_frame {
     u64 cookie;
     unsigned long due;
     unsigned int wait;
-    bool sent, no_ack;
+    bool sent, report_status;
     size_t len;
     u8 buf[];
 };
@@ -1467,6 +1468,8 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
     bool multicast = is_multicast_ether_addr(hdr->da);
     struct vwifi_mgmt *dst;
     struct vwifi_radio *last_radio = NULL;
+    enum vwifi_mgmt_path path =
+        tx->report_status ? VWIFI_MGMT_TX_STATUS : VWIFI_MGMT_FRAME;
     struct vwifi_mgmt_verdict verdict = {.action = VWIFI_MGMT_PASS};
     bool ack = false;
 
@@ -1484,8 +1487,8 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
          */
         if (dst->vif->radio != last_radio) {
             last_radio = dst->vif->radio;
-            verdict = vwifi_mgmt_match(src->vif, dst->vif, tx->buf, tx->len,
-                                       VWIFI_MGMT_FRAME);
+            verdict =
+                vwifi_mgmt_match(src->vif, dst->vif, tx->buf, tx->len, path);
         }
         if (verdict.action == VWIFI_MGMT_DROP)
             continue;
@@ -1532,7 +1535,7 @@ static void vwifi_mgmt_end_wait(struct vwifi_mgmt *mgmt,
 static void vwifi_mgmt_cancel_tx(struct vwifi_mgmt *mgmt,
                                  struct vwifi_mgmt_frame *tx)
 {
-    if (!tx->sent && !tx->no_ack)
+    if (!tx->sent && tx->report_status)
         cfg80211_mgmt_tx_status(mgmt->wdev, tx->cookie, tx->buf, tx->len, false,
                                 GFP_ATOMIC);
     if (tx->wait)
@@ -1586,7 +1589,7 @@ static void vwifi_mgmt_timer(struct timer_list *timer)
                 break;
             ack = vwifi_mgmt_deliver(mgmt, tx);
 
-            if (!tx->no_ack)
+            if (tx->report_status)
                 cfg80211_mgmt_tx_status(mgmt->wdev, tx->cookie, tx->buf,
                                         tx->len, ack, GFP_ATOMIC);
             tx->sent = true;
@@ -1749,7 +1752,7 @@ static int vwifi_mgmt_tx(struct wiphy *wiphy,
     tx = kzalloc(struct_size(tx, buf, params->len), GFP_KERNEL);
     if (!tx)
         return -ENOMEM;
-    tx->no_ack = params->dont_wait_for_ack;
+    tx->report_status = !params->dont_wait_for_ack;
     tx->wait = params->wait;
     tx->len = params->len;
     memcpy(tx->buf, params->buf, tx->len);
@@ -1947,9 +1950,13 @@ static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
             memcmp(buf + rule->offset, rule->match, rule->len))
             continue;
 
-        /* Only count a rule if this path can honor it. DEL_STATION
-         * has no TX status and must still remove the AP's station.
+        /* Only count a rule if this path can honor it. Reserve ACK
+         * actions for mgmt_tx requests that report a TX status.
          */
+        if (path != VWIFI_MGMT_TX_STATUS &&
+            (rule->verdict.action == VWIFI_MGMT_ACK_ONLY ||
+             rule->verdict.action == VWIFI_MGMT_DROP_ACK))
+            continue;
         if (path == VWIFI_MGMT_DEL_STA &&
             rule->verdict.action != VWIFI_MGMT_PASS)
             continue;

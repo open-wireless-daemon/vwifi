@@ -85,6 +85,11 @@ EOF""")
     assert not machine.succeed("iw dev").strip()
 
 with subtest("Scan and associate only within the creating namespace"):
+    # The device SME exchanges authentication frames without a TX
+    # status. Skip both ACK rules and count the exchange instead.
+    machine.succeed(ns_command("red", "mgmt_filter * * b0 2 action=pass"),
+                    ns_command("red", "mgmt_filter red-sta red-ap b0 1 action=ack_only"),
+                    ns_command("red", "mgmt_filter red-ap red-sta b0 1 action=drop_ack"))
     for ns, channel, freq, subnet in groups:
         iw = f"ip netns exec {ns} iw dev client"
         scan = machine.succeed(f"{iw} scan")
@@ -92,6 +97,13 @@ with subtest("Scan and associate only within the creating namespace"):
         machine.succeed(f"{iw} connect shared {group_bssid}")
         wait(f"{iw} link | grep 'freq: {freq}'")
         wait(f"ip netns exec {ns}-ap iw dev ap station get {group_sta}")
+    dump = machine.succeed(f"nsenter --net=/run/netns/red cat {ctl}").splitlines()
+    assert "mgmt_filter * * b0 0 action=pass" in dump, dump
+    assert "mgmt_filter red-sta red-ap b0 1 action=ack_only" in dump, dump
+    assert "mgmt_filter red-ap red-sta b0 1 action=drop_ack" in dump, dump
+    machine.succeed(ns_command("red", "mgmt_filter * * b0 0"),
+                    ns_command("red", "mgmt_filter red-sta red-ap b0 0"),
+                    ns_command("red", "mgmt_filter red-ap red-sta b0 0"))
 
 with subtest("Scope management rules to the group's radios and validate selectors"):
     for invalid in ("08 -1", "d0 -2", "d0 1 24 abc", "d0 1 24 zz",

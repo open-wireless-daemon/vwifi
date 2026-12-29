@@ -346,9 +346,11 @@ to count deliveries while letting the frame through.
 
 For management transmissions with a TX status, `action=ack_only` prevents
 reception but allows the normal unicast ACK. `action=drop_ack` delivers
-the frame and suppresses the ACK. Neither option creates an extra TX
-status. Broadcasts and frames sent without a listening peer never get
-an ACK. A reverse-direction all-frame drop also suppresses the ACK.
+the frame and suppresses the ACK. Each transmission still reports one
+status. Internally generated frames and transmissions sent with
+`NL80211_ATTR_DONT_WAIT_FOR_ACK` skip these rules without using up the
+count. Broadcasts and frames sent without a listening peer never get an
+ACK. A reverse-direction all-frame drop also suppresses the ACK.
 
 Use `delay=1` through `delay=60000` to delay reception in milliseconds.
 This implies `action=pass` and can also be combined with `action=drop_ack`.
