@@ -122,6 +122,16 @@ struct vwifi_mgmt {
 /* SME stands for "station management entity" */
 enum sme_state { SME_DISCONNECTED, SME_CONNECTING, SME_CONNECTED };
 
+struct vwifi_beacon {
+    u32 len;
+    size_t head_len;
+    u8 ies[IE_MAX_LEN];
+    bool probe_template;
+    size_t probe_extra_len, probe_ie_len;
+    u8 probe_extra[IE_MAX_LEN];
+    u8 probe_ie[2 * IE_MAX_LEN + 2 + IEEE80211_MAX_SSID_LEN];
+};
+
 /* Virtual interface pointed to by netdev_priv(). Fields in the structure are
  * interface-dependent. Every interface has its own vwifi_vif, regardless of the
  * interface mode (STA, AP, IBSS...).
@@ -186,11 +196,6 @@ struct vwifi_vif {
             bool ap_control_port;
             bool privacy;
             bool hidden_ssid;
-            size_t beacon_head_ie_len;
-            bool probe_template;
-            size_t probe_extra_len, probe_ie_len;
-            u8 probe_extra[IE_MAX_LEN];
-            u8 probe_ie[2 * IE_MAX_LEN + 2 + IEEE80211_MAX_SSID_LEN];
             struct list_head ap_list;
             /* beacon interval in us */
             u64 beacon_int;
@@ -213,8 +218,7 @@ struct vwifi_vif {
 
     struct timer_list scan_complete;
     u8 req_bssid[ETH_ALEN];
-    u32 beacon_ie_len;
-    u8 beacon_ie[IE_MAX_LEN];
+    struct vwifi_beacon beacon;
 
     /* Store all STAs in the same BSS, right now only used when virtio enabled
      */
@@ -705,16 +709,16 @@ static void vwifi_remove_signals(struct vwifi_vif *vif)
  * Replace all fragments of a matching element, distinguishing vendor IEs
  * by OUI and type (e.g. WPS must not replace WPA or WMM).
  */
-static void vwifi_build_probe(struct vwifi_vif *vif)
+static void vwifi_build_probe(struct vwifi_vif *vif, struct vwifi_beacon *bcn)
 {
     const struct element *elem;
-    u8 *pos = vif->probe_ie;
+    u8 *pos = bcn->probe_ie;
 
     *pos++ = WLAN_EID_SSID;
     *pos++ = vif->ssid_len;
     memcpy(pos, vif->ssid, vif->ssid_len);
     pos += vif->ssid_len;
-    for_each_element(elem, vif->beacon_ie, vif->beacon_ie_len)
+    for_each_element(elem, bcn->ies, bcn->len)
     {
         size_t match = 0;
 
@@ -725,24 +729,25 @@ static void vwifi_build_probe(struct vwifi_vif *vif)
         else if (elem->id == WLAN_EID_EXTENSION)
             match = 1;
         if (elem->datalen >= match &&
-            cfg80211_find_elem_match(elem->id, vif->probe_extra,
-                                     vif->probe_extra_len, elem->data, match,
+            cfg80211_find_elem_match(elem->id, bcn->probe_extra,
+                                     bcn->probe_extra_len, elem->data, match,
                                      0))
             continue;
         memcpy(pos, elem, sizeof(*elem) + elem->datalen);
         pos += sizeof(*elem) + elem->datalen;
     }
-    memcpy(pos, vif->probe_extra, vif->probe_extra_len);
-    vif->probe_ie_len = pos - vif->probe_ie + vif->probe_extra_len;
+    memcpy(pos, bcn->probe_extra, bcn->probe_extra_len);
+    bcn->probe_ie_len = pos - bcn->probe_ie + bcn->probe_extra_len;
 }
 
 /* Preserve omitted components on partial beacon updates. */
 static int vwifi_set_beacon(struct vwifi_vif *vif,
+                            struct vwifi_beacon *bcn,
                             const struct cfg80211_beacon_data *beacon)
 {
     size_t offset = DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN;
-    size_t head = vif->ap_enabled ? vif->beacon_head_ie_len : 0;
-    size_t tail = vif->ap_enabled ? vif->beacon_ie_len - head : 0;
+    size_t head = vif->ap_enabled ? bcn->head_len : 0;
+    size_t tail = vif->ap_enabled ? bcn->len - head : 0;
 
     if (beacon->head) {
         if (beacon->head_len < offset)
@@ -762,33 +767,32 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
     if (beacon->probe_resp) {
         if (beacon->probe_resp_len < offset)
             return -EINVAL;
-        if (beacon->probe_resp_len - offset > sizeof(vif->probe_ie))
+        if (beacon->probe_resp_len - offset > sizeof(bcn->probe_ie))
             return -EMSGSIZE;
-        vif->probe_template = true;
-        vif->probe_ie_len = beacon->probe_resp_len - offset;
-        memcpy(vif->probe_ie, beacon->probe_resp + offset, vif->probe_ie_len);
+        bcn->probe_template = true;
+        bcn->probe_ie_len = beacon->probe_resp_len - offset;
+        memcpy(bcn->probe_ie, beacon->probe_resp + offset, bcn->probe_ie_len);
     } else if (beacon->proberesp_ies || !vif->ap_enabled) {
-        if (beacon->proberesp_ies_len > sizeof(vif->probe_extra))
+        if (beacon->proberesp_ies_len > sizeof(bcn->probe_extra))
             return -EMSGSIZE;
-        vif->probe_template = false;
-        vif->probe_extra_len = beacon->proberesp_ies_len;
-        if (vif->probe_extra_len)
-            memcpy(vif->probe_extra, beacon->proberesp_ies,
-                   vif->probe_extra_len);
+        bcn->probe_template = false;
+        bcn->probe_extra_len = beacon->proberesp_ies_len;
+        if (bcn->probe_extra_len)
+            memcpy(bcn->probe_extra, beacon->proberesp_ies,
+                   bcn->probe_extra_len);
     }
 
     if (beacon->tail)
-        memcpy(vif->beacon_ie + head, beacon->tail, tail);
+        memcpy(bcn->ies + head, beacon->tail, tail);
     else if (tail)
-        memmove(vif->beacon_ie + head, vif->beacon_ie + vif->beacon_head_ie_len,
-                tail);
+        memmove(bcn->ies + head, bcn->ies + bcn->head_len, tail);
     if (beacon->head)
-        memcpy(vif->beacon_ie, beacon->head + offset, head);
+        memcpy(bcn->ies, beacon->head + offset, head);
 
-    vif->beacon_head_ie_len = head;
-    vif->beacon_ie_len = head + tail;
-    if (!vif->probe_template)
-        vwifi_build_probe(vif);
+    bcn->head_len = head;
+    bcn->len = head + tail;
+    if (!bcn->probe_template)
+        vwifi_build_probe(vif, bcn);
     return 0;
 }
 
@@ -821,8 +825,8 @@ static struct cfg80211_bss *vwifi_report_ap(struct vwifi_vif *sta,
 #endif
     };
     u16 capability = WLAN_CAPABILITY_ESS;
-    const u8 *ies = ap->beacon_ie;
-    size_t len = ap->beacon_ie_len;
+    const u8 *ies = ap->beacon.ies;
+    size_t len = ap->beacon.len;
 
     if (!data.chan || (data.chan->flags & IEEE80211_CHAN_DISABLED) ||
         vwifi_blocked(ap, sta))
@@ -835,8 +839,8 @@ static struct cfg80211_bss *vwifi_report_ap(struct vwifi_vif *sta,
         capability |= WLAN_CAPABILITY_PRIVACY;
 
     if (probe) {
-        ies = ap->probe_ie;
-        len = ap->probe_ie_len;
+        ies = ap->beacon.probe_ie;
+        len = ap->beacon.probe_ie_len;
     }
 
     return cfg80211_inform_bss_data(
@@ -917,7 +921,7 @@ static struct cfg80211_bss *vwifi_report_ibss(struct vwifi_vif *vif,
     return cfg80211_inform_bss_data(
         wiphy, &data, CFG80211_BSS_FTYPE_BEACON, ibss->bssid,
         div_u64(data.boottime_ns, 1000), capability, ibss->ibss_beacon_int,
-        ibss->beacon_ie, ibss->beacon_ie_len, GFP_ATOMIC);
+        ibss->beacon.ies, ibss->beacon.len, GFP_ATOMIC);
 }
 
 static void ibss_inform_bss(struct vwifi_vif *vif)
@@ -2756,7 +2760,7 @@ static int vwifi_start_ap(struct wiphy *wiphy,
 
     vif->ssid_len = settings->ssid_len;
     memcpy(vif->ssid, settings->ssid, settings->ssid_len);
-    err = vwifi_set_beacon(vif, &settings->beacon);
+    err = vwifi_set_beacon(vif, &vif->beacon, &settings->beacon);
     if (err)
         return err;
 
@@ -2886,9 +2890,9 @@ static int vwifi_change_beacon(struct wiphy *wiphy,
 
     spin_lock_bh(&vif_list_lock);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
-    err = vwifi_set_beacon(vif, &info->beacon);
+    err = vwifi_set_beacon(vif, &vif->beacon, &info->beacon);
 #else
-    err = vwifi_set_beacon(vif, info);
+    err = vwifi_set_beacon(vif, &vif->beacon, info);
 #endif
     spin_unlock_bh(&vif_list_lock);
     return err;
@@ -3261,7 +3265,8 @@ static int vwifi_join_ibss(struct wiphy *wiphy,
     struct vwifi_vif *peer;
     size_t head = 2 + params->ssid_len;
 
-    if (!params->chandef.chan || params->ie_len > sizeof(vif->beacon_ie) - head)
+    if (!params->chandef.chan ||
+        params->ie_len > sizeof(vif->beacon.ies) - head)
         return -EINVAL;
 
     spin_lock_bh(&vif_list_lock);
@@ -3296,12 +3301,12 @@ static int vwifi_join_ibss(struct wiphy *wiphy,
     /* JOIN_IBSS supplies only the extra elements. cfg80211 looks up the
      * local BSS when processing the join notification.
      */
-    vif->beacon_ie[0] = WLAN_EID_SSID;
-    vif->beacon_ie[1] = vif->ssid_len;
-    memcpy(vif->beacon_ie + 2, vif->ssid, vif->ssid_len);
+    vif->beacon.ies[0] = WLAN_EID_SSID;
+    vif->beacon.ies[1] = vif->ssid_len;
+    memcpy(vif->beacon.ies + 2, vif->ssid, vif->ssid_len);
     if (params->ie_len)
-        memcpy(vif->beacon_ie + head, params->ie, params->ie_len);
-    vif->beacon_ie_len = head + params->ie_len;
+        memcpy(vif->beacon.ies + head, params->ie, params->ie_len);
+    vif->beacon.len = head + params->ie_len;
     bss = vwifi_report_ibss(vif, vif);
     if (!bss) {
         spin_unlock_bh(&vif_list_lock);
@@ -4232,8 +4237,8 @@ static void vwifi_virtio_mgmt_rx_connect_request(
      * which is what the upper user-space program (e.g. hostapd)
      * cares about.
      */
-    sinfo->assoc_req_ies = vif->beacon_ie;
-    sinfo->assoc_req_ies_len = vif->beacon_ie_len;
+    sinfo->assoc_req_ies = vif->beacon.ies;
+    sinfo->assoc_req_ies_len = vif->beacon.len;
 
     /* nl80211 will inform the user-space program (e.g. hostapd)
      * about the newly-associated station via generic netlink
@@ -4287,7 +4292,7 @@ static void vwifi_virtio_mgmt_rx_scan_request(
     struct vwifi_virtio_header *vvh;
     struct vwifi_virtio_scan_resp *scan_resp;
     int len = ETH_HLEN + VWIFI_VIRTIO_HEADER_TYPE_BYTE +
-              sizeof(struct vwifi_virtio_scan_resp) + vif->beacon_ie_len;
+              sizeof(struct vwifi_virtio_scan_resp) + vif->beacon.len;
 
     if (vif->wdev.iftype != NL80211_IFTYPE_AP)
         return;
@@ -4326,8 +4331,8 @@ static void vwifi_virtio_mgmt_rx_scan_request(
     memcpy(scan_resp->ssid, vif->ssid, vif->ssid_len);
     scan_resp->channel = cpu_to_le32(
         vif->wdev.wiphy->bands[NL80211_BAND_2GHZ]->channels[0].center_freq);
-    scan_resp->beacon_ies_len = cpu_to_le32(vif->beacon_ie_len);
-    memcpy(scan_resp->beacon_ies, vif->beacon_ie, vif->beacon_ie_len);
+    scan_resp->beacon_ies_len = cpu_to_le32(vif->beacon.len);
+    memcpy(scan_resp->beacon_ies, vif->beacon.ies, vif->beacon.len);
 
     vwifi_virtio_tx(vif, skb);
 }
