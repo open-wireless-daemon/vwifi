@@ -2795,7 +2795,8 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     /* A cache miss is an association rejection. Notify the station
      * before hostapd can start the handshake with a stale identifier.
      */
-    invalid_pmkid = sme->auth_type == NL80211_AUTHTYPE_OPEN_SYSTEM &&
+    invalid_pmkid = (sme->auth_type == NL80211_AUTHTYPE_OPEN_SYSTEM ||
+                     sme->auth_type == NL80211_AUTHTYPE_AUTOMATIC) &&
                     sme->crypto.n_akm_suites == 1 &&
                     sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_SAE &&
                     !vwifi_match_pmkid(ap, sta->ndev->dev_addr, sme);
@@ -4448,7 +4449,9 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
         wiphy->n_iface_combinations = 1;
     }
     wiphy->features |= NL80211_FEATURE_MAC_ON_CREATE | NL80211_FEATURE_SAE;
-    wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AP_PMKSA_CACHING);
+    if (wiphy->interface_modes &
+        (BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_P2P_GO)))
+        wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AP_PMKSA_CACHING);
 
     wiphy->cipher_suites = bands->ciphers;
     for (i = 0; i < ARRAY_SIZE(vwifi_ciphers); i++) {

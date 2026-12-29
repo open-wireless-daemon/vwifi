@@ -26,7 +26,7 @@ with subtest("Restrict modes and ciphers on individual radios"):
         error = machine.fail(ns_command("caps", f"{add} {invalid}") + " 2>&1")
         assert "Invalid argument" in error, error
 
-    machine.succeed(ns_command("caps", f"{add} iftype_disable=ap,adhoc "
+    machine.succeed(ns_command("caps", f"{add} iftype_disable=ap,adhoc,p2p_go "
                                "cipher_disable=ccmp,bip_cmac,gcmp,gcmp_256,ccmp_256,"
                                "bip_gmac,bip_gmac_256,bip_cmac_256"))
     name_interface("caps", "client")
@@ -35,11 +35,13 @@ with subtest("Restrict modes and ciphers on individual radios"):
     assert not any(line.strip() == "* AP" for line in limited.splitlines())
     assert "TKIP (00-0f-ac:2)" in limited
     assert "BEACON_PROTECTION" not in limited
+    assert "AP_PMKSA_CACHING" not in limited
 
     machine.succeed(ns_command("caps", "add full 02:00:00:00:02:02"))
     full = machine.succeed("ip netns exec caps iw phy full info")
     assert any(line.strip() == "* AP" for line in full.splitlines())
     assert "BEACON_PROTECTION" in full
+    assert "AP_PMKSA_CACHING" in full
     for suite in (4, 6, 8, 9, 10, 11, 12, 13):
         selector = f"(00-0f-ac:{suite})"
         assert selector in full and selector not in limited, selector
