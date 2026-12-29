@@ -2414,7 +2414,11 @@ static void __net_exit vwifi_net_exit(struct net *net)
     struct vwifi_group *group = vwifi_group(net);
     struct vwifi_vif *vif, *tmp;
 
-    /* Run before cfg80211 returns any visiting wiphys to init_net. */
+    /* Run before cfg80211 returns any visiting wiphys to init_net.
+     * The control mutex excludes all writers to vwifi_radios. Deletion
+     * takes vif_list_lock to unlink each radio and purge queued frames,
+     * so packet delivery and timers cannot retain a freed vif.
+     */
     mutex_lock(&vwifi_control_lock);
     list_for_each_entry_safe (vif, tmp, &vwifi_radios, list) {
         if (vif->group == group)
