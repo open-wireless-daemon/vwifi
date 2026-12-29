@@ -2284,11 +2284,6 @@ static int vwifi_scan(struct wiphy *wiphy,
         return -EBUSY;
     }
 
-    /* hostapd checks for overlapping BSSes before starting an HT40 AP. */
-    if (vif->ap_enabled) {
-        mutex_unlock(&vif->lock);
-        return -EPERM;
-    }
     vif->scan_request = request;
 
     mutex_unlock(&vif->lock);
@@ -3712,6 +3707,8 @@ static int vwifi_add_radio(struct net *net,
     err = vwifi_set_capabilities(wiphy, argc, argv);
     if (err)
         goto free_wiphy;
+    if (wiphy->interface_modes & BIT(NL80211_IFTYPE_AP))
+        wiphy->features |= NL80211_FEATURE_AP_SCAN;
     if (wiphy->interface_modes & BIT(NL80211_IFTYPE_ADHOC)) {
         wiphy->features |= NL80211_FEATURE_HT_IBSS;
         wiphy->flags |= WIPHY_FLAG_IBSS_RSN;

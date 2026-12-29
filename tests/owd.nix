@@ -70,6 +70,7 @@ let
       ./p2p.py
       ./mgmt.py
       ./dpp.py
+      ./scans.py
     ];
   };
 in {
