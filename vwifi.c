@@ -1960,6 +1960,43 @@ static int vwifi_start_ap(struct wiphy *wiphy,
     return 0;
 }
 
+/* Remove a directed Probe Response before its hidden beacon. cfg80211
+ * keeps the beacon linked while any responses still refer to it.
+ */
+static void vwifi_expire_ap(struct vwifi_vif *ap)
+{
+    struct vwifi_vif *sta;
+
+    list_for_each_entry (sta, &vwifi_radios, list) {
+        struct wiphy *wiphy = sta->wdev.wiphy;
+        struct ieee80211_channel *channel;
+        struct cfg80211_bss *bss;
+
+        if (sta->group != ap->group || sta == ap)
+            continue;
+        channel = ieee80211_get_channel(wiphy, ap->channel->center_freq);
+        if (!channel)
+            continue;
+
+        bss =
+            cfg80211_get_bss(wiphy, channel, ap->bssid, ap->ssid, ap->ssid_len,
+                             IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+        if (bss) {
+            cfg80211_unlink_bss(wiphy, bss);
+            cfg80211_put_bss(wiphy, bss);
+        }
+        if (!ap->hidden_ssid)
+            continue;
+
+        bss = cfg80211_get_bss(wiphy, channel, ap->bssid, NULL, 0,
+                               IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+        if (bss) {
+            cfg80211_unlink_bss(wiphy, bss);
+            cfg80211_put_bss(wiphy, bss);
+        }
+    }
+}
+
 static void vwifi_virtio_disconnect_tx(struct vwifi_vif *vif);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 2)
@@ -1980,6 +2017,7 @@ static int vwifi_stop_ap(struct wiphy *wiphy, struct net_device *ndev)
     spin_lock_bh(&vif_list_lock);
     vif->ap_enabled = false;
     list_del_init(&vif->ap_list);
+    vwifi_expire_ap(vif);
     list_for_each_entry_safe (pos, safe, &vif->bss_list, bss_list)
         vwifi_disconnect_sta(pos, WLAN_REASON_DEAUTH_LEAVING, false);
     vwifi_flush_frames(vif);
