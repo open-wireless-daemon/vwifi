@@ -67,15 +67,17 @@ PY""").strip()
         wait("journalctl -u p2p-wpas | grep 'P2P-GO-NEG-SUCCESS role=GO'")
         wait("journalctl -u p2p-wpas | grep WPS-SUCCESS")
         wait("journalctl -u owd | grep 'p2p_peer_provision_done() err=0 n_creds=1'")
-        machine.succeed(f"busctl set-property {prop} b false", f"busctl set-property {prop} b true")
-        machine.succeed(f"{wpas} p2p_stop_find | grep -x OK")
+        # The client can already be waiting for DHCP. Stop the group
+        # owner and let OWD release the client before reusing its slot.
+        machine.succeed("systemctl stop p2p-wpas")
+        wait("! iw dev | grep -q 'type P2P-client'")
 
     with subtest("Remove a radio with a P2P device and a group on a temporary channel"):
         machine.succeed("iw phy vw_phy1 interface add group0 type __p2pcl",
                         "ip link set group0 up", "iw dev group0 roc start 2462 5000")
         control("del vw_phy1")
         machine.fail("ip link show group0", "ip link show vw1")
-        machine.succeed("systemctl stop owd p2p-wpas", "ip netns del peer", "rmmod vwifi")
+        machine.succeed("systemctl stop owd", "ip netns del peer", "rmmod vwifi")
         machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
 except Exception:
     print(machine.execute("journalctl -b -u owd -u p2p-wpas --no-pager; "
