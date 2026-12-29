@@ -51,6 +51,10 @@ static const u32 vwifi_cipher_suites[] = {
     WLAN_CIPHER_SUITE_WEP104,
     WLAN_CIPHER_SUITE_TKIP,
     WLAN_CIPHER_SUITE_CCMP,
+    WLAN_CIPHER_SUITE_AES_CMAC,
+    WLAN_CIPHER_SUITE_BIP_GMAC_128,
+    WLAN_CIPHER_SUITE_BIP_GMAC_256,
+    WLAN_CIPHER_SUITE_BIP_CMAC_256,
 };
 
 /* The creating namespace owns the radios in a group for their entire
@@ -1971,6 +1975,19 @@ static int vwifi_set_default_key(struct wiphy *wiphy,
     return 0;
 }
 
+/* cfg80211 validates IGTK ciphers and lengths before add_key. As with data
+ * keys, simulate selection without retaining keys or protecting frames.
+ */
+static int vwifi_set_default_mgmt_key(struct wiphy *wiphy,
+                                      vwifi_sta_dev *dev,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+                                      int link_id,
+#endif
+                                      u8 key_idx)
+{
+    return key_idx == 4 || key_idx == 5 ? 0 : -EINVAL;
+}
+
 static void vwifi_virtio_sta_entry_request(struct vwifi_vif *vif,
                                            const u8 *bssid);
 static void vwifi_virtio_sta_entry_response(struct vwifi_vif *vif,
@@ -2271,6 +2288,7 @@ static struct cfg80211_ops vwifi_cfg_ops = {
     .add_key = vwifi_add_key,
     .del_key = vwifi_del_key,
     .set_default_key = vwifi_set_default_key,
+    .set_default_mgmt_key = vwifi_set_default_mgmt_key,
     .change_station = vwifi_change_station,
     .del_station = vwifi_del_station,
     .set_tx_power = vwifi_set_tx_power,

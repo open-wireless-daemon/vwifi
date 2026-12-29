@@ -26,6 +26,9 @@ port authorization without encrypting data frames.
 The test checks the chosen BSSID, frequency, port authorization and traffic
 before and after a firmware roam. It also covers a stalled handshake,
 an AP kick, AP shutdown, radio removal during a scan and hidden SSID discovery.
+One AP requires management frame protection. OWD and hostapd negotiate it
+and install management keys, which vwifi accepts without retaining them.
+The driver does not transmit or protect management frames.
 The guest has no external network interface. It enables AF_ALG for OWD on
 kernels that restrict it by default.
 

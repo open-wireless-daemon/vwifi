@@ -15,7 +15,7 @@ def wait(command: str) -> None:
     machine.wait_until_succeeds(command, timeout=timeout)
 
 
-def start_ap(index: int, channel: int) -> None:
+def start_ap(index: int, channel: int, *, ssid: str = "vwifi-test", ieee80211w: int = 0) -> None:
     name = f"ap{index}"
     machine.succeed(f"ip netns add {name}; iw phy vw_phy{index} set netns name {name}")
     machine.succeed(f"""cat >/tmp/{name}.conf <<EOF
@@ -24,7 +24,8 @@ driver=nl80211
 ctrl_interface=/run/hostapd
 hw_mode={"a" if channel > 14 else "g"}
 channel={channel}
-ssid=vwifi-test
+ssid={ssid}
+ieee80211w={ieee80211w}
 wpa=2
 wpa_passphrase=test-passphrase
 wpa_key_mgmt=WPA-PSK
@@ -47,7 +48,7 @@ def connected(index: int, bssid: str, freq: int) -> None:
 machine.start()
 machine.wait_for_unit("multi-user.target")
 machine.succeed("if test -e /proc/sys/crypto/af_alg_restrict; then sysctl -w crypto.af_alg_restrict=0; fi")
-machine.succeed("modprobe cfg80211; insmod /etc/vwifi.ko station=3 fw_roam=1")
+machine.succeed("modprobe cfg80211; insmod /etc/vwifi.ko station=4 fw_roam=1")
 machine.succeed("iw reg set US")
 wait("iw reg get | grep 'country US:'")
 try:
@@ -113,6 +114,15 @@ try:
         wait("iw dev vw1 link | grep 'Not connected'")
         wait("iwctl station vw1 show | grep -E 'State +disconnected'")
 
+    with subtest("Connect with WPA2-PSK and required management frame protection"):
+        start_ap(3, 11, ssid="vwifi-pmf", ieee80211w=2)
+        machine.succeed("iwctl station vw1 scan")
+        wait("iwctl station vw1 get-networks | grep vwifi-pmf")
+        machine.succeed("timeout 20 iwctl --passphrase test-passphrase station vw1 connect vwifi-pmf")
+        connected(3, "00:76:77:33:00:00", 2462)
+        machine.succeed(f"hostapd_cli -i vw3 sta {sta_mac} | grep -F '[MFP]'")
+        machine.succeed("iwctl station vw1 disconnect", "systemctl stop ap3")
+
     with subtest("Remove and recreate a radio with a scan in progress"):
         machine.succeed("systemctl stop owd ap0; rmmod vwifi")
         machine.succeed("insmod /etc/vwifi.ko station=0")
@@ -153,5 +163,5 @@ EOF""")
         machine.succeed("rmmod vwifi")
         machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
 except Exception:
-    print(machine.execute("journalctl -b -u owd -u ap0 -u ap2 -u hidden --no-pager; iw dev; dmesg | tail -60")[1])
+    print(machine.execute("journalctl -b -u owd -u ap0 -u ap2 -u ap3 -u hidden --no-pager; iw dev; dmesg | tail -60")[1])
     raise
