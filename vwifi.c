@@ -2022,6 +2022,17 @@ static int vwifi_set_default_mgmt_key(struct wiphy *wiphy,
     return key_idx == 4 || key_idx == 5 ? 0 : -EINVAL;
 }
 
+/* Beacon integrity keys (BIGTK) have their own key slots. */
+static int vwifi_set_default_beacon_key(struct wiphy *wiphy,
+                                        vwifi_sta_dev *dev,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+                                        int link_id,
+#endif
+                                        u8 key_idx)
+{
+    return key_idx == 6 || key_idx == 7 ? 0 : -EINVAL;
+}
+
 static void vwifi_virtio_sta_entry_request(struct vwifi_vif *vif,
                                            const u8 *bssid);
 static void vwifi_virtio_sta_entry_response(struct vwifi_vif *vif,
@@ -2325,6 +2336,7 @@ static struct cfg80211_ops vwifi_cfg_ops = {
     .del_key = vwifi_del_key,
     .set_default_key = vwifi_set_default_key,
     .set_default_mgmt_key = vwifi_set_default_mgmt_key,
+    .set_default_beacon_key = vwifi_set_default_beacon_key,
     .change_station = vwifi_change_station,
     .del_station = vwifi_del_station,
     .set_tx_power = vwifi_set_tx_power,
@@ -2560,6 +2572,7 @@ static int vwifi_add_radio(struct net *net, const char *name, const u8 *addr)
     if (fw_roam)
         wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
     wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
+    wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_BEACON_PROTECTION);
     wiphy->cipher_suites = vwifi_cipher_suites;
     wiphy->n_cipher_suites = ARRAY_SIZE(vwifi_cipher_suites);
 

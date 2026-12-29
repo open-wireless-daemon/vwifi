@@ -27,6 +27,7 @@ hw_mode={"a" if channel > 14 else "g"}
 channel={channel}
 ssid={ssid}
 ieee80211w={ieee80211w}
+beacon_prot={int(bool(ieee80211w))}
 wpa=2
 wpa_passphrase=test-passphrase
 wpa_key_mgmt=WPA-PSK
