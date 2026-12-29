@@ -78,6 +78,9 @@ The [P2P tests](p2p.py) create a management-only P2P Device alongside
 the station and exercise a separate group client or group owner. OWD
 discovers a listening wpa_supplicant through an active scan. The scan
 visits the requested channels within a single 100 ms window.
+The peers then negotiate a group with wpa_supplicant as its owner.
+This test ends when OWD receives the group credentials over WPS.
+It does not check the subsequent client reconnect or IP configuration.
 
 The guest has no external network interface. It enables AF_ALG for OWD on
 kernels that restrict it by default.

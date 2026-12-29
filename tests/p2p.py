@@ -31,7 +31,7 @@ try:
         # its identity from a Probe Response in the active scan results.
         machine.succeed(f"{wpas} p2p_listen 30 | grep -x OK")
         # OWD releases discovery when the requesting bus client exits.
-        machine.succeed(f"""/etc/p2p-python - {adapter} <<'PY'
+        peer_path = machine.succeed(f"""/etc/p2p-python - {adapter} <<'PY'
 import sys
 import time
 import dbus
@@ -52,9 +52,22 @@ try:
     assert props["Name"] == "testdev2", props
     assert props["DeviceCategory"] == "display", props
     assert props["DeviceSubcategory"] == "monitor", props
+    print(path)
 finally:
     device.ReleaseDiscovery()
-PY""")
+PY""").strip()
+
+    with subtest("Negotiate a P2P group and provision OWD as its client"):
+        client_mac = machine.succeed("cat /sys/class/net/vw1/address").strip()
+        machine.succeed(f"{wpas} p2p_connect {client_mac} pbc go_intent=10 auth | grep -x OK")
+        # PushButton also waits for IP configuration. This test stops at
+        # delivery of the group credentials to the client.
+        machine.succeed(f"busctl --expect-reply=no call net.connman.iwd {peer_path} "
+                        "net.connman.iwd.SimpleConfiguration PushButton")
+        wait("journalctl -u p2p-wpas | grep 'P2P-GO-NEG-SUCCESS role=GO'")
+        wait("journalctl -u p2p-wpas | grep WPS-SUCCESS")
+        wait("journalctl -u owd | grep 'p2p_peer_provision_done() err=0 n_creds=1'")
+        machine.succeed(f"busctl set-property {prop} b false", f"busctl set-property {prop} b true")
         machine.succeed(f"{wpas} p2p_stop_find | grep -x OK")
 
     with subtest("Remove a radio with a P2P device and a group on a temporary channel"):

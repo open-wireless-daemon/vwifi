@@ -793,10 +793,15 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
         beacon->assocresp_ies_len > sizeof(bcn->assocresp_ies))
         return -EMSGSIZE;
 
-    /* hostapd may supply both forms. The complete template already
-     * contains the extra IEs, including the probe-specific WPS attributes.
+    /* The offload template includes WPS, but hostapd builds it for
+     * non-P2P probes. For a GO use the response-specific P2P elements
+     * supplied separately, replacing the corresponding beacon elements.
      */
-    if (beacon->probe_resp) {
+    if (beacon->probe_resp &&
+        !(vif->wdev.iftype == NL80211_IFTYPE_P2P_GO && beacon->proberesp_ies &&
+          cfg80211_find_vendor_ie(WLAN_OUI_WFA, WLAN_OUI_TYPE_WFA_P2P,
+                                  beacon->proberesp_ies,
+                                  beacon->proberesp_ies_len))) {
         if (beacon->probe_resp_len < offset)
             return -EINVAL;
         if (beacon->probe_resp_len - offset > sizeof(bcn->probe_ie))
