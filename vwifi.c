@@ -123,6 +123,7 @@ struct vwifi_mgmt {
 enum sme_state { SME_DISCONNECTED, SME_CONNECTING, SME_CONNECTED };
 
 struct vwifi_beacon {
+    u16 capability;
     u32 len;
     size_t head_len;
     u8 ies[IE_MAX_LEN];
@@ -786,8 +787,12 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
         memcpy(bcn->ies + head, beacon->tail, tail);
     else if (tail)
         memmove(bcn->ies + head, bcn->ies + bcn->head_len, tail);
-    if (beacon->head)
+    if (beacon->head) {
+        const struct ieee80211_mgmt *hdr = (const void *) beacon->head;
+
+        bcn->capability = le16_to_cpu(hdr->u.beacon.capab_info);
         memcpy(bcn->ies, beacon->head + offset, head);
+    }
 
     bcn->head_len = head;
     bcn->len = head + tail;
@@ -824,7 +829,7 @@ static struct cfg80211_bss *vwifi_report_ap(struct vwifi_vif *sta,
         .scan_width = NL80211_BSS_CHAN_WIDTH_20,
 #endif
     };
-    u16 capability = WLAN_CAPABILITY_ESS;
+    u16 capability = ap->beacon.capability;
     const u8 *ies = ap->beacon.ies;
     size_t len = ap->beacon.len;
 
@@ -835,8 +840,6 @@ static struct cfg80211_bss *vwifi_report_ap(struct vwifi_vif *sta,
     /* The station can still hear beacons if its probe cannot reach the AP. */
     if (probe && vwifi_blocked(sta, ap))
         probe = false;
-    if (ap->privacy)
-        capability |= WLAN_CAPABILITY_PRIVACY;
 
     if (probe) {
         ies = ap->beacon.probe_ie;
@@ -3713,6 +3716,7 @@ static int vwifi_add_radio(struct net *net,
      */
     wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_EXT_KEY_ID);
     wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
+    wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_RRM);
 
     err = vwifi_set_capabilities(wiphy, argc, argv);
     if (err)

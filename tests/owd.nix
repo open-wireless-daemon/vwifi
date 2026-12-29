@@ -71,6 +71,7 @@ let
       ./mgmt.py
       ./dpp.py
       ./scans.py
+      ./measurement.py
     ];
   };
 in {

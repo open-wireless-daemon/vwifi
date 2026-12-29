@@ -48,6 +48,11 @@ expiry and cancellation. Each interface can listen on one temporary
 channel for up to five seconds. Management frames stay within the
 creating namespace's group.
 
+The [radio measurement tests](measurement.py) check an ANQP exchange
+with a Hotspot 2.0 AP before association. Once connected to a second
+AP, OWD answers a beacon request by scanning for the first AP on a
+different channel and reporting its BSSID.
+
 The [DPP test](dpp.py) drops the first Authentication Response, checks
 OWD's retry, and verifies that provisioning by wpa_supplicant leads to a
 connection to the configured WPA2 network.
