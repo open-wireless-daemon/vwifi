@@ -29,8 +29,7 @@ with subtest("Offload the initial FT-PSK four-way handshake"):
             machine.succeed(f"ip netns add {name}",
                             f"iw phy {name} set netns name {name}")
             start_ft_ap(index, channel)
-        control("signal ft-sta ft-ap0 -35")
-        control("signal ft-sta ft-ap2 -65")
+        control("filter ft-ap2 ft-sta 0 -1")
         machine.succeed("systemctl start owd")
         wait("iwctl station vw1 show")
         machine.succeed("iwctl station vw1 scan")
@@ -43,6 +42,7 @@ with subtest("Offload the initial FT-PSK four-way handshake"):
 
         # Firmware cannot yet complete FT reassociation with AP SME. It
         # must neither notify a successful roam nor tear down the old link.
+        control("filter ft-ap2 ft-sta 0 0")
         error = machine.fail(f"bash -c 'echo roam ft-sta {ap2} > {ctl}' 2>&1")
         assert "Operation not supported" in error, error
         machine.fail(f"ip netns exec ft-ap2 iw dev vw2 station get {sta_mac}")
@@ -50,7 +50,6 @@ with subtest("Offload the initial FT-PSK four-way handshake"):
         # A fresh association to the other AP uses its own key holder IDs.
         machine.succeed("iwctl station vw1 disconnect", "systemctl stop ft-ap0")
         wait("iwctl station vw1 show | grep -E 'State +disconnected'")
-        control("signal ft-sta ft-ap2 -30")
         machine.succeed("iwctl station vw1 scan")
         wait("iwctl station vw1 show | grep -E 'Scanning +no'")
         machine.succeed("timeout 20 iwctl station vw1 connect vwifi-ft")

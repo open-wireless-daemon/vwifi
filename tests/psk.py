@@ -11,8 +11,8 @@ with subtest("Offload the WPA2-PSK handshake to the station radio"):
             machine.succeed(f"ip netns add psk{index}",
                             f"iw phy vw_phy{index} set netns name psk{index}")
             start_ap(index, channel, prefix="psk", ssid="vwifi-offload")
-        control("signal vw_phy1 vw_phy0 -35")
-        control("signal vw_phy1 vw_phy2 -65")
+        # Both APs can have the same scan rank even with different RSSI.
+        control("filter vw_phy2 vw_phy1 0 -1")
         machine.succeed("systemd-run --unit=psk-events iw event", "systemctl start owd")
         wait("iwctl station vw1 show")
         machine.succeed("iwctl station vw1 scan")
@@ -27,6 +27,7 @@ with subtest("Offload the WPA2-PSK handshake to the station radio"):
         machine.succeed("hostapd_cli -i vw0 raw REKEY_GTK | grep OK")
         wait("journalctl -u psk0 | grep 'group key handshake completed'")
         connected(0, ap0, 2412)
+        control("filter vw_phy2 vw_phy1 0 0")
         control(f"roam vw_phy1 {ap2} 2000")
         machine.succeed("hostapd_cli -i vw2 chan_switch 3 2417 | grep -x OK")
         wait("journalctl -u psk2 | grep 'AP-CSA-FINISHED freq=2417'")
