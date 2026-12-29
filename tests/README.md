@@ -103,10 +103,16 @@ the scanner at that address. OWD discovers a listening wpa_supplicant
 through an active scan. The scan visits the requested channels within
 a single 100 ms window.
 The peers then negotiate a group with wpa_supplicant as its owner.
-The test checks that OWD receives the group credentials over WPS.
-It sets `EnableNetworkConfiguration=true` because the client can reach
-DHCP before the group is torn down. It does not require a successful
-reconnect or lease.
+OWD receives credentials over WPS and rejoins as a P2P client. The
+test uses dnsmasq on the group interface to give the client a lease.
+It checks the peer's D-Bus properties, pings the owner over the client
+interface and disconnects the peer before removing the radio.
+
+When a station disconnects and immediately rejoins the same BSS,
+the AP may still be removing the previous association. The driver
+waits for that station deletion or until 100 ms after departure before
+adding the station again. OWE and external SAE already wait for an AP
+reply during setup.
 
 The guest has no external network interface. It enables AF_ALG for OWD on
 kernels that restrict it by default.

@@ -1,8 +1,9 @@
+import shlex
+
 machine.succeed("insmod /etc/vwifi.ko station=2", "ip netns add peer",
                 "iw phy vw_phy0 set netns name peer")
 try:
     with subtest("Enable a P2P device on each radio"):
-        # The P2P client can enter IP configuration as soon as it rejoins.
         machine.succeed("mkdir -p /etc/iwd",
                         "printf '[General]\\nEnableNetworkConfiguration=true\\n' >/etc/iwd/main.conf",
                         "systemd-run --unit=p2p-wpas ip netns exec peer "
@@ -75,17 +76,33 @@ PY""").strip()
     with subtest("Negotiate a P2P group and provision OWD as its client"):
         client_mac = machine.succeed("cat /sys/class/net/vw1/address").strip()
         machine.succeed(f"{wpas} p2p_connect {client_mac} pbc go_intent=10 auth | grep -x OK")
-        # PushButton also waits for IP configuration. This test stops at
-        # delivery of the group credentials to the client.
+        # PushButton waits for IP configuration. Start the DHCP server
+        # once the group interface is available.
         machine.succeed(f"busctl --expect-reply=no call net.connman.iwd {peer_path} "
                         "net.connman.iwd.SimpleConfiguration PushButton")
         wait("journalctl -u p2p-wpas | grep 'P2P-GO-NEG-SUCCESS role=GO'")
+        wait("ip netns exec peer iw dev | grep 'type P2P-GO'")
+        owner = machine.succeed("ip netns exec peer iw dev | "
+                                "awk '/Interface/ {dev=$2} /type P2P-GO/ {print dev}'").strip()
+        machine.succeed(f"ip -n peer addr add 192.0.2.1/24 dev {owner}",
+                        "systemd-run --unit=p2p-dhcp ip netns exec peer "
+                        "/run/current-system/sw/bin/dnsmasq --no-daemon --port=0 "
+                        f"--interface={owner} --dhcp-leasefile=/tmp/p2p-leases "
+                        "--dhcp-broadcast --no-ping --dhcp-range=192.0.2.30,192.0.2.30,1h")
         wait("journalctl -u p2p-wpas | grep WPS-SUCCESS")
-        wait("journalctl -u owd | grep 'p2p_peer_provision_done() err=0 n_creds=1'")
-        # The client can already be waiting for DHCP. Stop the group
-        # owner and let OWD release the client before reusing its slot.
-        machine.succeed("systemctl stop p2p-wpas")
+        wait("journalctl -u owd -I | grep 'p2p_peer_provision_done() err=0 n_creds=1'")
+
+    with subtest("Rejoin the P2P group and obtain a lease from its owner"):
+        peer = f"net.connman.iwd {peer_path} net.connman.iwd.p2p.Peer"
+        wait(f"busctl get-property {peer} Connected | grep -x 'b true'")
+        address = machine.succeed(f"busctl get-property {peer} ConnectedIP")
+        assert shlex.split(address) == ["s", "192.0.2.1"], address
+        client = shlex.split(machine.succeed(f"busctl get-property {peer} ConnectedInterface"))[1]
+        wait(f"ip -4 addr show {client} | grep 'inet 192.0.2.30/24'")
+        machine.succeed(f"ping -I {client} -c 1 -W 2 192.0.2.1",
+                        f"busctl call {peer} Disconnect")
         wait("! iw dev | grep -q 'type P2P-client'")
+        machine.succeed("systemctl stop p2p-dhcp p2p-wpas")
 
     with subtest("Remove a radio with a P2P device and a group on a temporary channel"):
         machine.succeed("iw phy vw_phy1 interface add group0 type __p2pcl",
@@ -96,6 +113,6 @@ PY""").strip()
                         "ip netns del peer", "rmmod vwifi")
         machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
 except Exception:
-    print(machine.execute("journalctl -b -u owd -u p2p-wpas --no-pager; "
-                          "iw dev; ip netns exec peer iw dev; dmesg | tail -60")[1])
+    print(machine.execute("journalctl -b -u owd -u p2p-wpas -u p2p-dhcp --no-pager; "
+                          "iw dev; ip addr; ip netns exec peer iw dev; dmesg | tail -60")[1])
     raise

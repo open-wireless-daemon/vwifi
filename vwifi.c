@@ -52,6 +52,7 @@ MODULE_DESCRIPTION("virtual cfg80211 driver");
 #define VWIFI_HS20_DGAF_DISABLED BIT(0)
 
 #define SCAN_TIMEOUT_MS 100 /*< millisecond */
+#define VWIFI_REJOIN_MS 100
 
 /* Names match OWD's hw.conf and tools/hwsim.c. */
 static const char *const vwifi_iftype_names[] = {
@@ -223,6 +224,8 @@ struct vwifi_vif {
             struct delayed_work roam_work;
             bool roam_pending;
             unsigned long roam_due;
+            u8 last_bssid[ETH_ALEN] __aligned(2);
+            unsigned long last_leave;
 
             /* Association waiting for an AP or station userspace reply. */
             struct vwifi_vif *pending_ap;
@@ -231,6 +234,7 @@ struct vwifi_vif {
             struct delayed_work pending_work;
             unsigned long pending_due;
             bool pending_owe;
+            bool pending_rejoin;
             bool pending_reassoc;
             bool pending_had_link;
             enum vwifi_sae_state sae_state;
@@ -2272,6 +2276,10 @@ static void vwifi_unlink_sta(struct vwifi_vif *sta)
 
 static void vwifi_disconnect_sta(struct vwifi_vif *sta, u16 reason, bool local)
 {
+    if (local) {
+        ether_addr_copy(sta->last_bssid, sta->bssid);
+        sta->last_leave = jiffies;
+    }
     vwifi_unlink_sta(sta);
     sta->sme_state = SME_DISCONNECTED;
     eth_zero_addr(sta->bssid);
@@ -2286,6 +2294,7 @@ static void vwifi_link_sta(struct vwifi_vif *sta, struct vwifi_vif *ap)
 {
     list_add_tail(&sta->bss_list, &ap->bss_list);
     sta->ap = ap;
+    eth_zero_addr(sta->last_bssid);
     ether_addr_copy(sta->bssid, ap->bssid);
     sta->sme_state = SME_CONNECTED;
     sta->conn_time = sta->active_time = jiffies;
@@ -2351,6 +2360,7 @@ static void vwifi_end_pending(struct vwifi_vif *sta)
     list_del_init(&sta->pending_list);
     sta->pending_ap = NULL;
     sta->pending_owe = false;
+    sta->pending_rejoin = false;
     sta->pending_reassoc = false;
     sta->pending_had_link = false;
     sta->sae_state = VWIFI_SAE_NONE;
@@ -2391,24 +2401,11 @@ static void vwifi_fail_connect(struct vwifi_vif *sta, int status)
     vwifi_cancel_pending(sta);
 }
 
-static void vwifi_pending_timeout(struct work_struct *work)
-{
-    struct vwifi_vif *sta =
-        container_of(to_delayed_work(work), struct vwifi_vif, pending_work);
-
-    spin_lock_bh(&vif_list_lock);
-    /* A cancelled callback may race a new attempt by this station. */
-    if (sta->pending_ap && time_after_eq(jiffies, sta->pending_due))
-        vwifi_fail_connect(sta, -1);
-    spin_unlock_bh(&vif_list_lock);
-}
-
 static void vwifi_begin_pending(struct vwifi_vif *sta,
                                 struct vwifi_vif *ap,
-                                struct cfg80211_bss *bss)
+                                struct cfg80211_bss *bss,
+                                unsigned long timeout)
 {
-    unsigned long timeout = msecs_to_jiffies(5000);
-
     sta->sme_state = SME_CONNECTING;
     sta->pending_ap = ap;
     sta->pending_bss = bss;
@@ -2446,10 +2443,15 @@ static void vwifi_finish_connect(struct vwifi_vif *sta,
      * channel if this AP completed a switch while userspace replied.
      */
     if (bss->channel->center_freq != ap->chandef.chan->center_freq ||
-        vwifi_blocked(sta, ap) || vwifi_blocked(ap, sta) ||
-        (!sta->pending_owe &&
-         vwifi_assoc_req_blocked(sta, ap, sta->pending_reassoc)) ||
-        vwifi_assoc_resp_blocked(sta, ap, sta->pending_reassoc)) {
+        vwifi_blocked(sta, ap) || vwifi_blocked(ap, sta)) {
+        vwifi_fail_connect(sta, -1);
+        return;
+    }
+    /* A rejoin has already checked both frames in vwifi_local_connect. */
+    if (!sta->pending_rejoin &&
+        ((!sta->pending_owe &&
+          vwifi_assoc_req_blocked(sta, ap, sta->pending_reassoc)) ||
+         vwifi_assoc_resp_blocked(sta, ap, sta->pending_reassoc))) {
         vwifi_fail_connect(sta, -1);
         return;
     }
@@ -2480,6 +2482,23 @@ static void vwifi_finish_connect(struct vwifi_vif *sta,
     vwifi_end_pending(sta);
     vwifi_associate(sta, ap, bss, resp_ie, len);
     kfree(combined);
+}
+
+static void vwifi_pending_timeout(struct work_struct *work)
+{
+    struct vwifi_vif *sta =
+        container_of(to_delayed_work(work), struct vwifi_vif, pending_work);
+
+    spin_lock_bh(&vif_list_lock);
+    /* A cancelled callback may race a new attempt by this station. */
+    if (sta->pending_ap && time_after_eq(jiffies, sta->pending_due)) {
+        if (sta->pending_rejoin)
+            vwifi_finish_connect(sta, sta->pending_ap, WLAN_STATUS_SUCCESS,
+                                 NULL, 0);
+        else
+            vwifi_fail_connect(sta, -1);
+    }
+    spin_unlock_bh(&vif_list_lock);
 }
 
 static void vwifi_start_owe(struct vwifi_vif *sta)
@@ -2716,6 +2735,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     bool sae = sme->auth_type == NL80211_AUTHTYPE_SAE;
     bool reassoc = !!sme->prev_bssid;
     bool invalid_pmkid, had_link;
+    unsigned long rejoin = 0;
     u8 *ie = sme->ie_len ? kmemdup(sme->ie, sme->ie_len, GFP_KERNEL) : NULL;
 
     if (!ie && sme->ie_len)
@@ -2801,6 +2821,21 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
                     sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_SAE &&
                     !vwifi_match_pmkid(ap, sta->ndev->dev_addr, sme);
 
+    /* A client can rejoin immediately after WPS. The AP may still be
+     * processing the previous departure, including a DEL_STATION for
+     * the same MAC. Wait briefly for that command before accepting
+     * another association. External auth and OWE already
+     * wait for the AP before adding the station.
+     */
+    if (!sae && !owe && !invalid_pmkid &&
+        ether_addr_equal(sta->last_bssid, ap->bssid)) {
+        unsigned long elapsed = jiffies - sta->last_leave;
+        unsigned long interval = msecs_to_jiffies(VWIFI_REJOIN_MS);
+
+        if (elapsed < interval)
+            rejoin = interval - elapsed;
+    }
+
     /* Once we accept the reassociation, leave the old AP without a
      * disconnect event. The new AP owns any pending exchange, so the
      * old AP can go away while userspace completes SAE or OWE.
@@ -2815,15 +2850,16 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     sta->control_port = sme->crypto.control_port;
     sta->ssid_len = sme->ssid_len;
     memcpy(sta->ssid, sme->ssid, sme->ssid_len);
-    if (owe || sae || invalid_pmkid) {
+    if (owe || sae || invalid_pmkid || rejoin) {
         sta->pending_reassoc = reassoc;
         sta->pending_had_link = had_link;
-        vwifi_begin_pending(sta, ap, bss);
+        sta->pending_rejoin = !!rejoin;
+        vwifi_begin_pending(sta, ap, bss, rejoin ?: msecs_to_jiffies(5000));
         if (invalid_pmkid) {
             vwifi_fail_connect(sta, VWIFI_STATUS_INVALID_PMKID);
         } else if (owe) {
             vwifi_start_owe(sta);
-        } else {
+        } else if (sae) {
             sta->sae_state = VWIFI_SAE_START;
             schedule_work(&sta->radio->sae_work);
         }
@@ -3128,6 +3164,18 @@ static int vwifi_del_station(struct wiphy *wiphy,
             continue;
         vwifi_disconnect_sta(sta, params->reason_code, false);
         ret = 0;
+    }
+    /* A delete for the previous link releases a waiting rejoin.
+     * The station was already gone, so still return -ENOENT.
+     */
+    if (ret == -ENOENT) {
+        list_for_each_entry (sta, &vif->pending_stations, pending_list) {
+            if (!sta->pending_rejoin ||
+                !ether_addr_equal(sta->ndev->dev_addr, params->mac))
+                continue;
+            vwifi_finish_connect(sta, vif, WLAN_STATUS_SUCCESS, NULL, 0);
+            break;
+        }
     }
     spin_unlock_bh(&vif_list_lock);
     return ret;
