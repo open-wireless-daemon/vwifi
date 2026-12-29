@@ -200,7 +200,8 @@ struct vwifi_vif {
         };
         /* Structure for IBSS(ad hoc) mode */
         struct {
-            struct list_head ibss_list;
+            struct list_head ibss_list, ibss_peers;
+            bool ibss_control_port;
             struct cfg80211_chan_def ibss_chandef;
             u16 ibss_beacon_int;
             bool ibss_privacy;
@@ -938,37 +939,83 @@ static void ibss_inform_bss(struct vwifi_vif *vif)
     spin_unlock_bh(&vif_list_lock);
 }
 
-static bool vwifi_ibss_peer(struct vwifi_vif *vif, struct vwifi_vif *peer)
+/* Track both ends of an IBSS link. A controlled port opens separately
+ * on each station after it completes the handshake with that peer.
+ */
+struct vwifi_ibss_peer {
+    struct list_head list;
+    struct vwifi_vif *vif;
+    struct vwifi_ibss_peer *other;
+    bool authorized;
+};
+
+static struct vwifi_ibss_peer *vwifi_find_ibss_peer(struct vwifi_vif *vif,
+                                                    const u8 *mac)
 {
-    return peer != vif && peer->ssid_len == vif->ssid_len &&
-           !memcmp(peer->ssid, vif->ssid, vif->ssid_len) &&
-           ether_addr_equal(peer->bssid, vif->bssid) &&
-           peer->ibss_chandef.chan->center_freq ==
-               vif->ibss_chandef.chan->center_freq;
+    struct vwifi_ibss_peer *peer;
+
+    list_for_each_entry (peer, &vif->ibss_peers, list)
+        if (ether_addr_equal(mac, peer->vif->ndev->dev_addr))
+            return peer;
+    return NULL;
+}
+
+static void vwifi_ibss_link(struct vwifi_vif *a, struct vwifi_vif *b)
+{
+    struct vwifi_ibss_peer *ab, *ba;
+    struct station_info info = {};
+
+    ab = kzalloc(sizeof(*ab), GFP_ATOMIC);
+    ba = kzalloc(sizeof(*ba), GFP_ATOMIC);
+    if (!ab || !ba) {
+        kfree(ab);
+        kfree(ba);
+        return;
+    }
+
+    ab->vif = b;
+    ab->other = ba;
+    ab->authorized = !a->ibss_control_port;
+    list_add_tail(&ab->list, &a->ibss_peers);
+    ba->vif = a;
+    ba->other = ab;
+    ba->authorized = !b->ibss_control_port;
+    list_add_tail(&ba->list, &b->ibss_peers);
+    cfg80211_new_sta(vwifi_sta_device(a), b->ndev->dev_addr, &info, GFP_ATOMIC);
+    cfg80211_new_sta(vwifi_sta_device(b), a->ndev->dev_addr, &info, GFP_ATOMIC);
 }
 
 /* Discover peers at the first beacon interval, after the join event.
- * The last peer to become ready reports both ends of the new link.
+ * Retry missing links while a directional rule prevents discovery.
  */
 static void vwifi_ibss_work(struct work_struct *work)
 {
     struct vwifi_vif *vif =
         container_of(to_delayed_work(work), struct vwifi_vif, ibss_work);
     struct vwifi_vif *peer;
+    bool retry = false;
 
     spin_lock_bh(&vif_list_lock);
     vif->ibss_ready = true;
     list_for_each_entry (peer, &vif->group->ibss_list, ibss_list) {
-        struct station_info info = {};
-
-        if (!peer->ibss_ready || !vwifi_ibss_peer(vif, peer) ||
-            vwifi_blocked(vif, peer) || vwifi_blocked(peer, vif))
+        if (peer == vif || !peer->ibss_ready ||
+            peer->ibss_privacy != vif->ibss_privacy ||
+            peer->ssid_len != vif->ssid_len ||
+            memcmp(peer->ssid, vif->ssid, vif->ssid_len) ||
+            !ether_addr_equal(peer->bssid, vif->bssid) ||
+            peer->ibss_chandef.chan->center_freq !=
+                vif->ibss_chandef.chan->center_freq ||
+            vwifi_find_ibss_peer(vif, peer->ndev->dev_addr))
             continue;
-        cfg80211_new_sta(vwifi_sta_device(peer), vif->ndev->dev_addr, &info,
-                         GFP_ATOMIC);
-        cfg80211_new_sta(vwifi_sta_device(vif), peer->ndev->dev_addr, &info,
-                         GFP_ATOMIC);
+        if (vwifi_blocked(vif, peer) || vwifi_blocked(peer, vif)) {
+            retry = true;
+            continue;
+        }
+        vwifi_ibss_link(vif, peer);
     }
+    if (retry)
+        schedule_delayed_work(&vif->ibss_work,
+                              usecs_to_jiffies(vif->ibss_beacon_int * 1024));
     spin_unlock_bh(&vif_list_lock);
 }
 
@@ -1816,7 +1863,7 @@ static netdev_tx_t vwifi_ndo_start_xmit(struct sk_buff *skb,
                                         struct net_device *dev)
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
-    struct vwifi_vif *peer;
+    struct vwifi_ibss_peer *peer;
     const struct ethhdr *eth;
     unsigned long flags;
     bool sent = false;
@@ -1845,12 +1892,13 @@ static netdev_tx_t vwifi_ndo_start_xmit(struct sk_buff *skb,
             sent = vwifi_ap_tx(vif, NULL, skb);
         break;
     case NL80211_IFTYPE_ADHOC:
-        list_for_each_entry (peer, &vif->group->ibss_list, ibss_list) {
-            if (!vwifi_ibss_peer(vif, peer))
+        list_for_each_entry (peer, &vif->ibss_peers, list) {
+            if (eth->h_proto != htons(ETH_P_PAE) &&
+                (!peer->authorized || !peer->other->authorized))
                 continue;
             if (is_multicast_ether_addr(eth->h_dest) ||
-                ether_addr_equal(eth->h_dest, peer->ndev->dev_addr))
-                sent |= vwifi_send(vif, peer, skb);
+                ether_addr_equal(eth->h_dest, peer->vif->ndev->dev_addr))
+                sent |= vwifi_send(vif, peer->vif, skb);
         }
         break;
     default:
@@ -2343,6 +2391,20 @@ static int vwifi_get_station(struct wiphy *wiphy,
     bool authorized;
 
     spin_lock_bh(&vif_list_lock);
+    if (vif->wdev.iftype == NL80211_IFTYPE_ADHOC) {
+        struct vwifi_ibss_peer *peer = vwifi_find_ibss_peer(vif, mac);
+
+        if (peer) {
+            sinfo->filled = BIT_ULL(NL80211_STA_INFO_STA_FLAGS) |
+                            BIT_ULL(NL80211_STA_INFO_SIGNAL);
+            sinfo->sta_flags.mask = BIT(NL80211_STA_FLAG_AUTHORIZED);
+            if (peer->authorized)
+                sinfo->sta_flags.set = BIT(NL80211_STA_FLAG_AUTHORIZED);
+            sinfo->signal = vwifi_signal(vif, peer->vif);
+        }
+        spin_unlock_bh(&vif_list_lock);
+        return peer ? 0 : -ENOENT;
+    }
     sta = vwifi_lookup_sta(vif, mac);
     if (!sta) {
         spin_unlock_bh(&vif_list_lock);
@@ -2425,7 +2487,17 @@ static int vwifi_dump_station(struct wiphy *wiphy,
     int ret = -ENOENT;
 
     spin_lock_bh(&vif_list_lock);
-    if (vif->ap && !idx) {
+    if (vif->wdev.iftype == NL80211_IFTYPE_ADHOC) {
+        struct vwifi_ibss_peer *peer;
+
+        list_for_each_entry (peer, &vif->ibss_peers, list) {
+            if (idx--)
+                continue;
+            ether_addr_copy(mac, peer->vif->ndev->dev_addr);
+            ret = 0;
+            break;
+        }
+    } else if (vif->ap && !idx) {
         ether_addr_copy(mac, vif->bssid);
         ret = 0;
     } else if (vif->ap_enabled) {
@@ -2481,6 +2553,7 @@ static void vwifi_init_vif(struct vwifi_vif *vif,
     INIT_LIST_HEAD(&vif->bss_list);
     INIT_LIST_HEAD(&vif->ap_list);
     INIT_LIST_HEAD(&vif->ibss_list);
+    INIT_LIST_HEAD(&vif->ibss_peers);
     INIT_DELAYED_WORK(&vif->ibss_work, vwifi_ibss_work);
     hash_init(vif->bss_sta_table);
     timer_setup(&vif->scan_timeout, vwifi_scan_timeout, 0);
@@ -2966,15 +3039,13 @@ static int vwifi_change_station(struct wiphy *wiphy,
 
         spin_lock_bh(&vif_list_lock);
         if (vif->wdev.iftype == NL80211_IFTYPE_ADHOC) {
-            list_for_each_entry (sta, &vif->group->ibss_list, ibss_list) {
-                if (vwifi_ibss_peer(vif, sta) &&
-                    ether_addr_equal(mac, sta->ndev->dev_addr)) {
-                    spin_unlock_bh(&vif_list_lock);
-                    return 0;
-                }
-            }
+            struct vwifi_ibss_peer *peer = vwifi_find_ibss_peer(vif, mac);
+
+            if (peer &&
+                (params->sta_flags_mask & BIT(NL80211_STA_FLAG_AUTHORIZED)))
+                peer->authorized = authorized;
             spin_unlock_bh(&vif_list_lock);
-            return -ENOENT;
+            return peer ? 0 : -ENOENT;
         }
         sta = vwifi_lookup_sta(vif, mac);
         if (sta &&
@@ -3207,6 +3278,7 @@ static int vwifi_join_ibss(struct wiphy *wiphy,
     memcpy(vif->ssid, params->ssid, params->ssid_len);
     vif->ssid_len = params->ssid_len;
     vif->ibss_chandef = params->chandef;
+    vif->ibss_control_port = params->control_port;
     vif->ibss_beacon_int = params->beacon_interval ?: 100;
     vif->ibss_privacy =
         params->privacy ||
@@ -3254,15 +3326,18 @@ static int vwifi_join_ibss(struct wiphy *wiphy,
 static int vwifi_leave_ibss(struct wiphy *wiphy, struct net_device *ndev)
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(ndev);
-    struct vwifi_vif *peer;
+    struct vwifi_ibss_peer *peer, *tmp;
 
     cancel_delayed_work_sync(&vif->ibss_work);
     spin_lock_bh(&vif_list_lock);
     list_del_init(&vif->ibss_list);
-    list_for_each_entry (peer, &vif->group->ibss_list, ibss_list) {
-        if (vif->ibss_ready && peer->ibss_ready && vwifi_ibss_peer(vif, peer))
-            cfg80211_del_sta(vwifi_sta_device(peer), ndev->dev_addr,
-                             GFP_ATOMIC);
+    list_for_each_entry_safe (peer, tmp, &vif->ibss_peers, list) {
+        cfg80211_del_sta(vwifi_sta_device(peer->vif), ndev->dev_addr,
+                         GFP_ATOMIC);
+        list_del(&peer->other->list);
+        list_del(&peer->list);
+        kfree(peer->other);
+        kfree(peer);
     }
     vif->ibss_ready = false;
     memset(vif->ibss_group_ciphers, 0, sizeof(vif->ibss_group_ciphers));

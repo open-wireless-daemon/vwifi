@@ -23,9 +23,11 @@ try:
                 wait(f"busctl get-property net.connman.iwd {paths[i]} "
                      f"net.connman.iwd.AdHoc ConnectedPeers | grep -i '{addrs[1-i]}'")
                 wait(f"grep -x up /sys/class/net/vw{i}/operstate")
+                machine.succeed(f"iw dev vw{i} station get {addrs[1-i]} | grep -E 'authorized:[[:space:]]+yes'")
             machine.succeed("iwctl ad-hoc vw1 stop")
             wait(f"busctl get-property net.connman.iwd {paths[0]} "
                  "net.connman.iwd.AdHoc ConnectedPeers | grep -x 'as 0'")
+            assert not machine.succeed("iw dev vw0 station dump").strip()
             machine.succeed("iwctl ad-hoc vw0 stop")
     machine.succeed("systemctl stop owd-adhoc", "rmmod vwifi")
     machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
