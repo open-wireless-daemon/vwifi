@@ -28,15 +28,6 @@ the kernel's BSSID, frequency, port authorization and traffic before and
 after a firmware roam. It also covers a stalled handshake, an AP kick,
 AP shutdown, radio removal during a scan and hidden SSID discovery.
 
-The [DHCP test](dhcp.py) uses dnsmasq to broadcast an offer from a UDP
-socket. OWD checks the checksum on its packet socket, installs the lease
-and can then ping the AP in a separate network namespace.
-
-The [scan tests](scans.py) check that a requested scan finds a saved
-hidden network alongside a visible one. OWD enrolls with the visible
-network using a WPS PIN, then starts its own AP and scans for neighbors
-while the AP continues to run.
-
 A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
 The AP switches channels while the station stays connected. The test
@@ -47,6 +38,19 @@ An Extended Key ID connection starts in pairwise slot 1. The test
 checks the slot number and data traffic after each of five rekeys.
 The driver passes management frames between local radios through nl80211.
 It does not encrypt data or generate or check management integrity codes.
+
+The [scan tests](scans.py) check that a requested scan finds a saved
+hidden network alongside a visible one. OWD enrolls with the visible
+network using a WPS PIN, then starts its own AP and scans for neighbors
+while the AP continues to run.
+
+The [AP test](ap.py) runs OWD as the WPA2 access point. It checks that
+wpa_supplicant completes the handshake, OWD authorizes the station and
+the station can ping the AP from another network namespace.
+
+The [DHCP test](dhcp.py) uses dnsmasq to broadcast an offer from a UDP
+socket. OWD checks the checksum on its packet socket, installs the lease
+and can then ping the AP in a separate network namespace.
 
 The [management tests](mgmt.py) send a BSS Transition Management Request
 from hostapd to OWD, then verify the reassociation. They also check
@@ -83,8 +87,10 @@ the station and exercise a separate group client or group owner. OWD
 discovers a listening wpa_supplicant through an active scan. The scan
 visits the requested channels within a single 100 ms window.
 The peers then negotiate a group with wpa_supplicant as its owner.
-This test ends when OWD receives the group credentials over WPS.
-It does not check the subsequent client reconnect or IP configuration.
+The test checks that OWD receives the group credentials over WPS.
+It sets `EnableNetworkConfiguration=true` because the client can reach
+DHCP before the group is torn down. It does not require a successful
+reconnect or lease.
 
 The guest has no external network interface. It enables AF_ALG for OWD on
 kernels that restrict it by default.
@@ -117,7 +123,11 @@ reuse the same SSIDs and MAC addresses. The legacy `vwifi-tool` denylist
 only applies to radios created in the initial namespace.
 
 Create all radios for one test in the same namespace, then move individual
-wiphys as needed. A radio keeps its original group after a move. Issue
+wiphys before starting OWD. Its `-i` interface filter still allows it to
+create a P2P device on each visible radio. Moving that radio later can
+leave OWD tracking a device whose wiphy has disappeared.
+
+A radio keeps its original group after a move. Issue
 controls from that group's namespace, including for moved radios. Other
 groups get `ENODEV` when naming them. Use `nsenter --net` to keep the
 debugfs mount visible while switching network namespaces.
