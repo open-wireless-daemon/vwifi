@@ -301,6 +301,7 @@ struct vwifi_vif {
             unsigned long pending_due;
             bool pending_owe;
             bool pending_rejoin;
+            bool pending_delay;
             bool pending_reassoc;
             bool pending_had_link;
             enum vwifi_sae_state sae_state;
@@ -1175,25 +1176,36 @@ enum vwifi_mgmt_action {
     VWIFI_MGMT_DROP_ACK,
 };
 
+enum vwifi_mgmt_path {
+    VWIFI_MGMT_FRAME,
+    VWIFI_MGMT_IMMEDIATE,
+    VWIFI_MGMT_DEL_STA,
+};
+
 struct vwifi_mgmt_verdict {
     enum vwifi_mgmt_action action;
+    unsigned int delay_ms;
 };
 
 static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
                                                   struct vwifi_vif *dst,
                                                   const u8 *buf,
-                                                  size_t len);
+                                                  size_t len,
+                                                  enum vwifi_mgmt_path path);
 
-static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
-                               struct vwifi_vif *dst,
-                               const u8 *buf,
-                               size_t len)
+static bool vwifi_mgmt_blocked(struct vwifi_mgmt_verdict verdict)
 {
-    struct vwifi_mgmt_verdict verdict = vwifi_mgmt_match(src, dst, buf, len);
-
     return verdict.action == VWIFI_MGMT_DROP ||
            verdict.action == VWIFI_MGMT_ACK_ONLY;
 }
+
+static void vwifi_delay_mgmt(struct vwifi_vif *src,
+                             struct vwifi_vif *dst,
+                             u32 freq,
+                             const u8 *buf,
+                             size_t len,
+                             unsigned int delay_ms);
+static void vwifi_flush_frames(struct vwifi_vif *vif);
 
 /* Userspace AP MLME subscribes to beacons from neighboring BSSes.
  * Report these directly without populating the receiver's scan cache.
@@ -1209,11 +1221,19 @@ static void vwifi_report_obss(struct vwifi_vif *ap)
     put_unaligned_le64(div_u64(ktime_get_boottime_ns(), NSEC_PER_USEC),
                        bcn->header + DOT11_MGMT_HDR_LEN);
     list_for_each_entry (peer, &ap->group->ap_list, ap_list) {
+        struct vwifi_mgmt_verdict verdict;
+
         if (peer->radio == ap->radio ||
             !(peer->wdev.wiphy->flags & WIPHY_FLAG_REPORTS_OBSS) ||
-            peer->chandef.chan->center_freq != freq ||
-            vwifi_mgmt_blocked(ap, peer, frame, len))
+            peer->chandef.chan->center_freq != freq)
             continue;
+        verdict = vwifi_mgmt_match(ap, peer, frame, len, VWIFI_MGMT_FRAME);
+        if (vwifi_mgmt_blocked(verdict))
+            continue;
+        if (verdict.delay_ms) {
+            vwifi_delay_mgmt(ap, peer, freq, frame, len, verdict.delay_ms);
+            continue;
+        }
 
         cfg80211_report_obss_beacon(peer->wdev.wiphy, frame, len, freq,
                                     vwifi_signal(peer, ap));
@@ -1390,12 +1410,61 @@ static void vwifi_ft_rx(struct vwifi_vif *sta,
                         const struct ieee80211_mgmt *hdr,
                         size_t len);
 
+static struct ieee80211_channel *vwifi_mgmt_receiver(
+    struct vwifi_mgmt *dst,
+    const struct ieee80211_mgmt *hdr,
+    u32 freq)
+{
+    bool multicast = is_multicast_ether_addr(hdr->da);
+    bool scan_resp =
+        dst->scan && !multicast && ieee80211_is_probe_resp(hdr->frame_control);
+    struct ieee80211_channel *chan;
+
+    if (!dst->running)
+        return NULL;
+    if (!multicast &&
+        !ether_addr_equal(
+            hdr->da, scan_resp ? dst->vif->scan_addr : wdev_address(dst->wdev)))
+        return NULL;
+    chan = scan_resp ? vwifi_probe_channel(dst->scan, freq, hdr->bssid)
+                     : vwifi_mgmt_channel(dst);
+    return chan && chan->center_freq == freq ? chan : NULL;
+}
+
+static void vwifi_mgmt_rx(struct vwifi_vif *src,
+                          struct vwifi_mgmt *dst,
+                          struct ieee80211_channel *chan,
+                          u8 *buf,
+                          size_t len)
+{
+    struct ieee80211_mgmt *hdr = (void *) buf;
+    bool multicast = is_multicast_ether_addr(hdr->da);
+    u16 stype = le16_to_cpu(hdr->frame_control) & IEEE80211_FCTL_STYPE;
+    int dbm = dst->vif->ap_enabled ? vwifi_signal(src, dst->vif)
+                                   : vwifi_signal(dst->vif, src);
+
+    if (dst->scan && !multicast && stype == IEEE80211_STYPE_PROBE_RESP)
+        vwifi_probe_response(dst->wdev->wiphy, chan, dbm, hdr, len);
+    if (!multicast && dst->vif->ft && dst->vif->pending_ap == src &&
+        (stype == IEEE80211_STYPE_AUTH || stype == IEEE80211_STYPE_ASSOC_RESP ||
+         stype == IEEE80211_STYPE_REASSOC_RESP)) {
+        vwifi_ft_rx(dst->vif, hdr, len);
+        return;
+    }
+    if (!(dst->rx_stypes & BIT(stype >> 4)))
+        return;
+    if (multicast && stype == IEEE80211_STYPE_ACTION &&
+        !(dst->mcast_stypes & BIT(stype >> 4)))
+        return;
+
+    cfg80211_rx_mgmt(dst->wdev, chan->center_freq, dbm, buf, len, 0);
+}
+
 static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
                                struct vwifi_mgmt_frame *tx)
 {
     struct ieee80211_mgmt *hdr = (void *) tx->buf;
     bool multicast = is_multicast_ether_addr(hdr->da);
-    u16 stype = le16_to_cpu(hdr->frame_control) & IEEE80211_FCTL_STYPE;
     struct vwifi_mgmt *dst;
     struct vwifi_radio *last_radio = NULL;
     struct vwifi_mgmt_verdict verdict = {.action = VWIFI_MGMT_PASS};
@@ -1403,21 +1472,11 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
 
     list_for_each_entry (dst, &src->vif->group->mgmt, list) {
         struct ieee80211_channel *chan;
-        bool scan_resp;
-        int dbm;
 
-        if (!dst->running || src->wdev->wiphy == dst->wdev->wiphy)
+        if (src->wdev->wiphy == dst->wdev->wiphy)
             continue;
-        scan_resp =
-            dst->scan && !multicast && stype == IEEE80211_STYPE_PROBE_RESP;
-        if (!multicast &&
-            !ether_addr_equal(hdr->da, scan_resp ? dst->vif->scan_addr
-                                                 : wdev_address(dst->wdev)))
-            continue;
-        chan = scan_resp ? vwifi_probe_channel(dst->scan, tx->chan->center_freq,
-                                               hdr->bssid)
-                         : vwifi_mgmt_channel(dst);
-        if (!chan || chan->center_freq != tx->chan->center_freq)
+        chan = vwifi_mgmt_receiver(dst, hdr, tx->chan->center_freq);
+        if (!chan)
             continue;
 
         /* A single over-the-air delivery may reach multiple interfaces.
@@ -1425,7 +1484,8 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
          */
         if (dst->vif->radio != last_radio) {
             last_radio = dst->vif->radio;
-            verdict = vwifi_mgmt_match(src->vif, dst->vif, tx->buf, tx->len);
+            verdict = vwifi_mgmt_match(src->vif, dst->vif, tx->buf, tx->len,
+                                       VWIFI_MGMT_FRAME);
         }
         if (verdict.action == VWIFI_MGMT_DROP)
             continue;
@@ -1436,25 +1496,14 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
             ack = true;
         if (verdict.action == VWIFI_MGMT_ACK_ONLY)
             continue;
-        dbm = dst->vif->ap_enabled ? vwifi_signal(src->vif, dst->vif)
-                                   : vwifi_signal(dst->vif, src->vif);
-        if (scan_resp)
-            vwifi_probe_response(dst->wdev->wiphy, chan, dbm, hdr, tx->len);
-        if (!multicast && dst->vif->ft && dst->vif->pending_ap == src->vif &&
-            (stype == IEEE80211_STYPE_AUTH ||
-             stype == IEEE80211_STYPE_ASSOC_RESP ||
-             stype == IEEE80211_STYPE_REASSOC_RESP)) {
-            vwifi_ft_rx(dst->vif, hdr, tx->len);
-            continue;
-        }
-        if (!(dst->rx_stypes & BIT(stype >> 4)))
-            continue;
-        if (multicast && stype == IEEE80211_STYPE_ACTION &&
-            !(dst->mcast_stypes & BIT(stype >> 4)))
-            continue;
-
-        cfg80211_rx_mgmt(dst->wdev, chan->center_freq, dbm, tx->buf, tx->len,
-                         0);
+        /* Only RX is deferred. A response wait and its TX status still
+         * belong to this transmission, independent of the queued copy.
+         */
+        if (verdict.delay_ms)
+            vwifi_delay_mgmt(src->vif, dst->vif, chan->center_freq, tx->buf,
+                             tx->len, verdict.delay_ms);
+        else
+            vwifi_mgmt_rx(src->vif, dst, chan, tx->buf, tx->len);
     }
     return ack;
 }
@@ -1591,6 +1640,7 @@ static void vwifi_mgmt_stop(struct vwifi_mgmt *mgmt)
 
     spin_lock_bh(&vif_list_lock);
     mgmt->running = false;
+    vwifi_flush_frames(mgmt->vif);
     if (mgmt->roc_chan)
         vwifi_roc_expired(mgmt);
     list_for_each_entry_safe (tx, tmp, &mgmt->tx_queue, list)
@@ -1782,8 +1832,17 @@ struct vwifi_filter {
 struct vwifi_frame {
     struct list_head list;
     struct vwifi_vif *src, *dst;
-    struct sk_buff *skb;
     unsigned long expires;
+    enum { VWIFI_DATA, VWIFI_MGMT, VWIFI_KICK } type;
+    union {
+        struct sk_buff *skb;
+        struct {
+            u32 freq;
+            size_t len;
+        };
+        u16 reason;
+    };
+    u8 buf[];
 };
 
 #define VWIFI_MAX_PENDING 128
@@ -1870,7 +1929,8 @@ struct vwifi_mgmt_filter {
 static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
                                                   struct vwifi_vif *dst,
                                                   const u8 *buf,
-                                                  size_t len)
+                                                  size_t len,
+                                                  enum vwifi_mgmt_path path)
 {
     struct vwifi_mgmt_filter *rule;
 
@@ -1885,6 +1945,15 @@ static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
             continue;
         if (rule->offset + rule->len > len ||
             memcmp(buf + rule->offset, rule->match, rule->len))
+            continue;
+
+        /* Only count a rule if this path can honor it. DEL_STATION
+         * has no TX status and must still remove the AP's station.
+         */
+        if (path == VWIFI_MGMT_DEL_STA &&
+            rule->verdict.action != VWIFI_MGMT_PASS)
+            continue;
+        if (path == VWIFI_MGMT_IMMEDIATE && rule->verdict.delay_ms)
             continue;
 
         /* Keep a spent rule until the writer clears or replaces it. */
@@ -1913,33 +1982,46 @@ static void vwifi_purge_mgmt_filters(struct vwifi_group *group,
  */
 static bool vwifi_sme_blocked(struct vwifi_vif *src,
                               struct vwifi_vif *dst,
-                              u8 subtype)
+                              u8 subtype,
+                              unsigned int *delay_ms)
 {
-    return vwifi_mgmt_blocked(src, dst, &subtype, sizeof(subtype));
+    struct vwifi_mgmt_verdict verdict =
+        vwifi_mgmt_match(src, dst, &subtype, sizeof(subtype),
+                         delay_ms ? VWIFI_MGMT_FRAME : VWIFI_MGMT_IMMEDIATE);
+
+    if (delay_ms)
+        *delay_ms += verdict.delay_ms;
+    return vwifi_mgmt_blocked(verdict);
 }
 
-static bool vwifi_auth_blocked(struct vwifi_vif *sta, struct vwifi_vif *ap)
+static bool vwifi_auth_blocked(struct vwifi_vif *sta,
+                               struct vwifi_vif *ap,
+                               unsigned int *delay_ms)
 {
-    return vwifi_sme_blocked(sta, ap, IEEE80211_STYPE_AUTH) ||
-           vwifi_sme_blocked(ap, sta, IEEE80211_STYPE_AUTH);
+    return vwifi_sme_blocked(sta, ap, IEEE80211_STYPE_AUTH, delay_ms) ||
+           vwifi_sme_blocked(ap, sta, IEEE80211_STYPE_AUTH, delay_ms);
 }
 
 static bool vwifi_assoc_req_blocked(struct vwifi_vif *sta,
                                     struct vwifi_vif *ap,
-                                    bool reassoc)
+                                    bool reassoc,
+                                    unsigned int *delay_ms)
 {
     return vwifi_sme_blocked(
         sta, ap,
-        reassoc ? IEEE80211_STYPE_REASSOC_REQ : IEEE80211_STYPE_ASSOC_REQ);
+        reassoc ? IEEE80211_STYPE_REASSOC_REQ : IEEE80211_STYPE_ASSOC_REQ,
+        delay_ms);
 }
 
 static bool vwifi_assoc_resp_blocked(struct vwifi_vif *sta,
                                      struct vwifi_vif *ap,
-                                     bool reassoc)
+                                     bool reassoc,
+                                     unsigned int *delay_ms)
 {
     return vwifi_sme_blocked(
         ap, sta,
-        reassoc ? IEEE80211_STYPE_REASSOC_RESP : IEEE80211_STYPE_ASSOC_RESP);
+        reassoc ? IEEE80211_STYPE_REASSOC_RESP : IEEE80211_STYPE_ASSOC_RESP,
+        delay_ms);
 }
 
 static void vwifi_flush_frames(struct vwifi_vif *vif)
@@ -1951,7 +2033,8 @@ static void vwifi_flush_frames(struct vwifi_vif *vif)
             continue;
         list_del(&frame->list);
         vif->group->pending--;
-        kfree_skb(frame->skb);
+        if (frame->type == VWIFI_DATA)
+            kfree_skb(frame->skb);
         kfree(frame);
     }
 }
@@ -2036,6 +2119,28 @@ static void vwifi_rx(struct vwifi_vif *src,
         dst->stats.rx_dropped++;
 }
 
+/* Recheck the endpoint and channel at expiry without matching the rule
+ * a second time. Stopping either interface purges its queued copies.
+ */
+static void vwifi_deliver_mgmt(struct vwifi_frame *frame)
+{
+    struct vwifi_vif *src = frame->src, *dst = frame->dst;
+    struct ieee80211_mgmt *hdr = (void *) frame->buf;
+    struct ieee80211_channel *chan;
+
+    if (ieee80211_is_beacon(hdr->frame_control) && dst->ap_enabled &&
+        (dst->wdev.wiphy->flags & WIPHY_FLAG_REPORTS_OBSS)) {
+        if (dst->chandef.chan->center_freq == frame->freq)
+            cfg80211_report_obss_beacon(dst->wdev.wiphy, frame->buf, frame->len,
+                                        frame->freq, vwifi_signal(dst, src));
+        return;
+    }
+
+    chan = vwifi_mgmt_receiver(&dst->mgmt, hdr, frame->freq);
+    if (chan)
+        vwifi_mgmt_rx(src, &dst->mgmt, chan, frame->buf, frame->len);
+}
+
 static void vwifi_deliver_frames(struct timer_list *timer)
 {
     struct vwifi_group *group =
@@ -2051,7 +2156,18 @@ static void vwifi_deliver_frames(struct timer_list *timer)
         }
         list_del(&frame->list);
         group->pending--;
-        vwifi_rx(frame->src, frame->dst, frame->skb);
+        switch (frame->type) {
+        case VWIFI_DATA:
+            vwifi_rx(frame->src, frame->dst, frame->skb);
+            break;
+        case VWIFI_MGMT:
+            vwifi_deliver_mgmt(frame);
+            break;
+        case VWIFI_KICK:
+            if (frame->dst->ap == frame->src)
+                vwifi_disconnect_sta(frame->dst, frame->reason, false);
+            break;
+        }
         kfree(frame);
     }
     spin_unlock(&vif_list_lock);
@@ -2068,24 +2184,22 @@ static void vwifi_filters_exit(struct vwifi_group *group)
     vwifi_purge_mgmt_filters(group, NULL);
 }
 
-static bool vwifi_queue_frame(struct vwifi_vif *src,
-                              struct vwifi_vif *dst,
-                              struct sk_buff *skb,
-                              unsigned int delay_ms)
+static struct vwifi_frame *vwifi_queue_frame(struct vwifi_vif *src,
+                                             struct vwifi_vif *dst,
+                                             unsigned int delay_ms,
+                                             size_t len)
 {
     struct vwifi_group *group = src->group;
     struct vwifi_frame *frame, *pos;
 
     if (group->pending >= VWIFI_MAX_PENDING)
-        return false;
-    frame = kmalloc(sizeof(*frame), GFP_ATOMIC);
+        return NULL;
+    frame = kmalloc(struct_size(frame, buf, len), GFP_ATOMIC);
     if (!frame)
-        return false;
+        return NULL;
 
-    skb_dst_drop(skb);
     frame->src = src;
     frame->dst = dst;
-    frame->skb = skb;
     frame->expires = jiffies + msecs_to_jiffies(delay_ms);
 
     /* Keep equal-deadline frames in transmit order. */
@@ -2098,7 +2212,24 @@ static bool vwifi_queue_frame(struct vwifi_vif *src,
     group->pending++;
     if (list_is_first(&frame->list, &group->frames))
         mod_timer(&group->delivery_timer, frame->expires);
-    return true;
+    return frame;
+}
+
+static void vwifi_delay_mgmt(struct vwifi_vif *src,
+                             struct vwifi_vif *dst,
+                             u32 freq,
+                             const u8 *buf,
+                             size_t len,
+                             unsigned int delay_ms)
+{
+    struct vwifi_frame *frame = vwifi_queue_frame(src, dst, delay_ms, len);
+
+    if (!frame)
+        return;
+    frame->type = VWIFI_MGMT;
+    frame->freq = freq;
+    frame->len = len;
+    memcpy(frame->buf, buf, len);
 }
 
 static bool vwifi_send(struct vwifi_vif *src,
@@ -2128,9 +2259,16 @@ static bool vwifi_send(struct vwifi_vif *src,
         return false;
     if (!delay)
         vwifi_rx(src, dst, copy);
-    else if (!vwifi_queue_frame(src, dst, copy, delay)) {
-        kfree_skb(copy);
-        return false;
+    else {
+        struct vwifi_frame *frame = vwifi_queue_frame(src, dst, delay, 0);
+
+        if (!frame) {
+            kfree_skb(copy);
+            return false;
+        }
+        skb_dst_drop(copy);
+        frame->type = VWIFI_DATA;
+        frame->skb = copy;
     }
 
     src->stats.tx_packets++;
@@ -3416,6 +3554,7 @@ static void vwifi_end_pending(struct vwifi_vif *sta)
     sta->pending_ap = NULL;
     sta->pending_owe = false;
     sta->pending_rejoin = false;
+    sta->pending_delay = false;
     sta->pending_reassoc = false;
     sta->pending_had_link = false;
     sta->sae_state = VWIFI_SAE_NONE;
@@ -3749,11 +3888,11 @@ static void vwifi_finish_connect(struct vwifi_vif *sta,
         vwifi_fail_connect(sta, -1);
         return;
     }
-    /* A rejoin has already checked both frames in vwifi_local_connect. */
-    if (!sta->pending_rejoin &&
+    /* A deferred association already checked both frames in local_connect. */
+    if (!sta->pending_rejoin && !sta->pending_delay &&
         ((!sta->pending_owe &&
-          vwifi_assoc_req_blocked(sta, ap, sta->pending_reassoc)) ||
-         vwifi_assoc_resp_blocked(sta, ap, sta->pending_reassoc))) {
+          vwifi_assoc_req_blocked(sta, ap, sta->pending_reassoc, NULL)) ||
+         vwifi_assoc_resp_blocked(sta, ap, sta->pending_reassoc, NULL))) {
         vwifi_fail_connect(sta, -1);
         return;
     }
@@ -3794,7 +3933,7 @@ static void vwifi_pending_timeout(struct work_struct *work)
     spin_lock_bh(&vif_list_lock);
     /* A cancelled callback may race a new attempt by this station. */
     if (sta->pending_ap && time_after_eq(jiffies, sta->pending_due)) {
-        if (sta->pending_rejoin)
+        if (sta->pending_rejoin || sta->pending_delay)
             vwifi_finish_connect(sta, sta->pending_ap, WLAN_STATUS_SUCCESS,
                                  NULL, 0);
         else
@@ -4044,6 +4183,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     bool ap_mlme;
     bool invalid_pmkid, had_link;
     unsigned long rejoin = 0;
+    unsigned int delay_ms = 0;
     u8 *ie = sme->ie_len ? kmemdup(sme->ie, sme->ie_len, GFP_KERNEL) : NULL;
 
     if (!ie && sme->ie_len)
@@ -4115,10 +4255,11 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
      * and its response arrives through update_owe_info.
      */
     if (!sae && !ap_mlme) {
-        bool lost_auth = vwifi_auth_blocked(sta, ap);
+        unsigned int *delay = owe ? NULL : &delay_ms;
+        bool lost_auth = vwifi_auth_blocked(sta, ap, delay);
 
-        if (lost_auth || vwifi_assoc_req_blocked(sta, ap, reassoc) ||
-            (!owe && vwifi_assoc_resp_blocked(sta, ap, reassoc))) {
+        if (lost_auth || vwifi_assoc_req_blocked(sta, ap, reassoc, delay) ||
+            (!owe && vwifi_assoc_resp_blocked(sta, ap, reassoc, delay))) {
             enum nl80211_timeout_reason reason =
                 lost_auth ? NL80211_TIMEOUT_AUTH : NL80211_TIMEOUT_ASSOC;
 
@@ -4180,11 +4321,21 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         sta->ft = kzalloc(sizeof(*sta->ft), GFP_ATOMIC);
         if (!sta->ft || vwifi_ft_tx(sta, NULL, 0))
             vwifi_fail_connect(sta, -1);
-    } else if (owe || sae || invalid_pmkid || rejoin) {
+    } else if (owe || sae || invalid_pmkid || rejoin || delay_ms) {
+        unsigned long timeout = msecs_to_jiffies(5000);
+
         sta->pending_reassoc = reassoc;
         sta->pending_had_link = had_link;
         sta->pending_rejoin = !!rejoin;
-        vwifi_begin_pending(sta, ap, bss, rejoin ?: msecs_to_jiffies(5000));
+        /* Ordinary device SME connections have no userspace exchanges
+         * between authentication and association. Hold completion for
+         * the combined delays, still allowing the AP to reject the STA.
+         */
+        if (!owe && !sae && !invalid_pmkid) {
+            sta->pending_delay = !!delay_ms;
+            timeout = max(rejoin, msecs_to_jiffies(delay_ms));
+        }
+        vwifi_begin_pending(sta, ap, bss, timeout);
         if (invalid_pmkid) {
             vwifi_fail_connect(sta, VWIFI_STATUS_INVALID_PMKID);
         } else if (owe) {
@@ -4253,8 +4404,9 @@ static int vwifi_roam(struct vwifi_vif *sta,
     }
     if (!(ap->wdev.wiphy->flags & WIPHY_FLAG_HAVE_AP_SME))
         return -EOPNOTSUPP;
-    if (vwifi_auth_blocked(sta, ap) || vwifi_assoc_req_blocked(sta, ap, true) ||
-        vwifi_assoc_resp_blocked(sta, ap, true))
+    if (vwifi_auth_blocked(sta, ap, NULL) ||
+        vwifi_assoc_req_blocked(sta, ap, true, NULL) ||
+        vwifi_assoc_resp_blocked(sta, ap, true, NULL))
         return -ETIMEDOUT;
 
     bss = vwifi_report_ap(sta, ap, true);
@@ -4566,6 +4718,26 @@ static int vwifi_add_station(struct wiphy *wiphy,
     return ret;
 }
 
+static bool vwifi_delay_kick(struct vwifi_vif *ap,
+                             struct vwifi_vif *sta,
+                             const struct station_del_parameters *params)
+{
+    struct vwifi_mgmt_verdict verdict;
+    struct vwifi_frame *frame;
+    u8 subtype = params->subtype << 4;
+
+    verdict = vwifi_mgmt_match(ap, sta, &subtype, sizeof(subtype),
+                               VWIFI_MGMT_DEL_STA);
+    if (!verdict.delay_ms)
+        return false;
+    frame = vwifi_queue_frame(ap, sta, verdict.delay_ms, 0);
+    if (!frame)
+        return false;
+    frame->type = VWIFI_KICK;
+    frame->reason = params->reason_code;
+    return true;
+}
+
 static int vwifi_del_station(struct wiphy *wiphy,
                              vwifi_sta_dev *dev,
                              struct station_del_parameters *params)
@@ -4595,18 +4767,35 @@ static int vwifi_del_station(struct wiphy *wiphy,
     list_for_each_entry_safe (sta, tmp, &vif->bss_list, bss_list) {
         if (params->mac && !ether_addr_equal(sta->ndev->dev_addr, params->mac))
             continue;
-        vwifi_disconnect_sta(sta, params->reason_code, false);
         ret = 0;
+        if (params->mac && (wiphy->flags & WIPHY_FLAG_HAVE_AP_SME) &&
+            vwifi_delay_kick(vif, sta, params))
+            continue;
+        vwifi_disconnect_sta(sta, params->reason_code, false);
     }
-    /* A delete for the previous link releases a waiting rejoin.
-     * The station was already gone, so still return -ENOENT.
+    /* Reject an association held by a frame delay. A delete for the
+     * previous link instead releases a waiting rejoin, leaving -ENOENT.
      */
     if (ret == -ENOENT) {
         list_for_each_entry (sta, &vif->pending_stations, pending_list) {
-            if (!sta->pending_rejoin ||
-                !ether_addr_equal(sta->ndev->dev_addr, params->mac))
+            if (!ether_addr_equal(sta->ndev->dev_addr, params->mac))
                 continue;
-            vwifi_finish_connect(sta, vif, WLAN_STATUS_SUCCESS, NULL, 0);
+            if (sta->pending_delay) {
+                /* A late delete after WPS must neither reject this
+                 * connection nor release the artificial delay early.
+                 */
+                if (sta->pending_rejoin &&
+                    time_before(
+                        jiffies,
+                        sta->last_leave + msecs_to_jiffies(VWIFI_REJOIN_MS))) {
+                    sta->pending_rejoin = false;
+                    break;
+                }
+                vwifi_fail_connect(sta, WLAN_STATUS_UNSPECIFIED_FAILURE);
+                ret = 0;
+            } else if (sta->pending_rejoin) {
+                vwifi_finish_connect(sta, vif, WLAN_STATUS_SUCCESS, NULL, 0);
+            }
             break;
         }
     }
@@ -7075,22 +7264,38 @@ static struct virtio_driver virtio_vwifi = {
     .remove = vwifi_virtio_remove,
 };
 
-/* mgmt_filter SRC DST SUBTYPE COUNT [[OFFSET] HEX] [action=ACTION] */
+/* mgmt_filter SRC DST SUBTYPE COUNT [[OFFSET] HEX] [action=ACTION] [delay=MS]
+ */
 static int vwifi_set_mgmt_filter(struct vwifi_group *group,
                                  int argc,
                                  char **argv)
 {
     struct vwifi_mgmt_filter filter = {.subtype = U8_MAX}, *rule, *new = NULL;
+    int action = -1;
 
-    if (argc > 5 && !strncmp(argv[argc - 1], "action=", 7)) {
-        int action =
-            match_string(vwifi_mgmt_actions, ARRAY_SIZE(vwifi_mgmt_actions),
-                         argv[--argc] + 7);
+    while (argc > 5 && strchr(argv[argc - 1], '=')) {
+        char *value = argv[--argc];
+        const char *key = strsep(&value, "=");
 
-        if (action < 0)
+        if (action < 0 && !strcmp(key, "action")) {
+            action = match_string(vwifi_mgmt_actions,
+                                  ARRAY_SIZE(vwifi_mgmt_actions), value);
+            if (action < 0)
+                return -EINVAL;
+        } else if (!filter.verdict.delay_ms && !strcmp(key, "delay")) {
+            if (kstrtouint(value, 10, &filter.verdict.delay_ms) ||
+                !filter.verdict.delay_ms || filter.verdict.delay_ms > 60000)
+                return -EINVAL;
+        } else {
             return -EINVAL;
-        filter.verdict.action = action;
+        }
     }
+    if (action < 0)
+        action = filter.verdict.delay_ms ? VWIFI_MGMT_PASS : VWIFI_MGMT_DROP;
+    if (filter.verdict.delay_ms && action != VWIFI_MGMT_PASS &&
+        action != VWIFI_MGMT_DROP_ACK)
+        return -EINVAL;
+    filter.verdict.action = action;
     if (argc < 5 || argc > 7)
         return -EINVAL;
     if (strcmp(argv[1], "*")) {
@@ -7302,8 +7507,10 @@ static int vwifi_control_show(struct seq_file *seq, void *unused)
         seq_printf(seq, " %d", READ_ONCE(rule->count));
         if (rule->len)
             seq_printf(seq, " %u %*phN", rule->offset, rule->len, rule->match);
-        seq_printf(seq, " action=%s\n",
-                   vwifi_mgmt_actions[rule->verdict.action]);
+        seq_printf(seq, " action=%s", vwifi_mgmt_actions[rule->verdict.action]);
+        if (rule->verdict.delay_ms)
+            seq_printf(seq, " delay=%u", rule->verdict.delay_ms);
+        seq_putc(seq, '\n');
     }
     rtnl_unlock();
     mutex_unlock(&vwifi_control_lock);

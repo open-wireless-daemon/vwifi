@@ -80,6 +80,7 @@ let
       ./obss.py
       ./p2p.py
       ./mgmt.py
+      ./delay.py
       ./dpp.py
       ./scans.py
       ./measurement.py

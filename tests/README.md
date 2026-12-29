@@ -227,7 +227,7 @@ and check that every wiphy name becomes available again.
 | `del PHY` | Remove the radio and its signal and frame rules. |
 | `signal STA_PHY AP_PHY DBM` | Set the signal for scans, station statistics and RSSI threshold events. Range is −127 through −1 dBm, default −50. |
 | `filter SRC_PHY DST_PHY ETHERTYPE DELAY_MS` | Set one directional rule per radio hop. Use `0x888e` for EAPOL or `0` for all frames. Exact matches take precedence. Use `-1` to drop, `1`–`60000` to delay, or `0` to clear. |
-| `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX] [action=ACTION]` | Match management frames, including local connection exchanges. The default action is `drop`. |
+| `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX] [action=ACTION] [delay=MS]` | Match management frames, including local connection exchanges. The default action is `drop` unless a delay is given. |
 | `roam STA_PHY TARGET_BSSID [DELAY_MS]` | Move a connected station to another active AP with the same SSID and privacy setting. Requires firmware roaming on the station radio. |
 | `disconnect STA_PHY REASON` | Simulate an AP disconnect with the given IEEE 802.11 reason code. |
 
@@ -284,7 +284,7 @@ remain cached. Association and roaming require both directions to work.
 A blocked roam returns `ETIMEDOUT` and leaves the previous link intact.
 EtherType-specific rules and positive delays only affect data frames.
 
-Frame delay uses a separate queue of up to 128 frames per group.
+Data and management frames share a delay queue of up to 128 frames per group.
 Disconnecting a station discards its queued frames and preserves its rules.
 
 ### Management frame rules
@@ -308,6 +308,14 @@ the frame and suppresses the ACK. Neither option creates an extra TX
 status. Broadcasts and frames sent without a listening peer never get
 an ACK. A reverse-direction all-frame drop also suppresses the ACK.
 
+Use `delay=1` through `delay=60000` to delay reception in milliseconds.
+This implies `action=pass` and can also be combined with `action=drop_ack`.
+Count each delivery when it enters the queue. The transmitter gets its
+usual single status immediately. Frames delayed by the same rule arrive
+in order, provided the receiver is still listening on the channel. See
+the [delay tests](delay.py) for examples, including an undelayed frame
+overtaking two delayed ones.
+
 An all-frame drop set with `filter` takes precedence. The local connection
 and roaming paths check Authentication (`b0` in each direction), Association
 Request and Response (`00` and `10`), and Reassociation Request and Response
@@ -315,6 +323,15 @@ Request and Response (`00` and `10`), and Reassociation Request and Response
 frames. Only the subtype byte is available for these simulated frames.
 SAE authentication uses real frames and supports matching the body too.
 Management rules do not suppress simulated scan results.
+
+For a regular open or WPA2 connection with the device AP SME, vwifi
+adds the delays for the simulated authentication and association frames
+and defers connection completion. A directed AP deauthentication or
+disassociation can also be delayed or counted. A station deletion that
+flushes the whole AP always takes effect immediately. Simulated frames
+in OWE, external SAE association and device AP SME firmware roaming
+skip delay rules. Actual management frames, including SAE authentication
+and over-the-air FT exchanges, use the delay queue.
 
 To drop the first DPP Authentication Response in a worker's group, run
 
@@ -327,8 +344,9 @@ echo 'mgmt_filter * * d0 1 24 0409506f9a1a0101' > /sys/kernel/debug/vwifi/contro
 Read the same file from the creating namespace to see one line per radio,
 signal override and rule, including radios moved to another namespace.
 Each `radio PHY MAC` line uses the permanent MAC. Other lines follow the
-write syntax, with EtherTypes in hex, explicit offsets for byte patterns
-and an explicit management action. Line order is unspecified.
+write syntax, with EtherTypes in hex, explicit offsets for byte patterns,
+an explicit management action and `delay=MS` when set. Line order is
+unspecified.
 
 For example, observe one Neighbor Report Response from an AP to a station.
 
