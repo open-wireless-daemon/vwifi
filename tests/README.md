@@ -18,9 +18,9 @@ done
 ```
 
 [The test](owd.py) starts OWD's `iwd` on a station and two hostapd instances
-in separate network namespaces on channels 6 and 36. WPA2-PSK exercises
-OWD's FullMAC `NL80211_CMD_CONNECT` path and exchanges EAPOL through packet
-sockets. The daemons perform the handshake. The driver simulates key
+in separate network namespaces using HT on channel 6 and VHT80 on
+channel 36. WPA2-PSK exercises OWD's FullMAC `NL80211_CMD_CONNECT` path.
+The daemons exchange EAPOL through packet sockets. The driver simulates key
 installation and port authorization without encrypting data frames.
 
 The test checks OWD's `Station.ConnectedAccessPoint` property alongside
@@ -30,6 +30,8 @@ AP shutdown, radio removal during a scan and hidden SSID discovery.
 
 A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
+Three more APs each offer a single pairwise cipher. The test checks
+connectivity after negotiating GCMP, GCMP-256 and CCMP-256 in turn.
 The driver passes management frames between local radios through nl80211.
 It does not encrypt data or generate or check management integrity codes.
 
