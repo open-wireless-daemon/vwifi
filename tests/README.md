@@ -87,12 +87,28 @@ and check that every wiphy name becomes available again.
 
 | Command | Effect |
 | --- | --- |
-| `add PHY MAC` | Create a station radio with a unique name and permanent unicast MAC. |
+| `add PHY MAC [iftype_disable=LIST] [cipher_disable=LIST]` | Create a radio with a unique name and permanent unicast MAC. |
 | `del PHY` | Remove the radio and its signal and frame rules. |
 | `signal STA_PHY AP_PHY DBM` | Set the signal for scans, station statistics and RSSI threshold events. Range is −127 through −1 dBm, default −50. |
 | `filter SRC_PHY DST_PHY ETHERTYPE DELAY_MS` | Set one directional rule per radio hop. Use `0x888e` for EAPOL or `0` for all frames. Exact matches take precedence. Use `-1` to drop, `1`–`60000` to delay, or `0` to clear. |
 | `roam STA_PHY TARGET_BSSID [DELAY_MS]` | Move a connected station to another active AP with the same SSID and privacy setting. Requires `fw_roam=1`. |
 | `disconnect STA_PHY REASON` | Simulate an AP disconnect with the given IEEE 802.11 reason code. |
+
+The optional `add` arguments take comma-separated names from OWD's
+`hw.conf`. They only remove capabilities from the new radio.
+
+- `iftype_disable` accepts `station`, `ap`, `adhoc`, `p2p_client`, `p2p_go`
+  and `mesh_point`. Disabling an unsupported mode has no effect. The
+  initial interface uses the first remaining mode in the order station,
+  AP, ad hoc. At least one of these must remain enabled.
+- `cipher_disable` accepts `wep40`, `wep104`, `tkip`, `ccmp`, `gcmp`,
+  `gcmp_256`, `ccmp_256`, `bip_cmac`, `bip_gmac`, `bip_gmac_256` and
+  `bip_cmac_256`. Disabling every BIP cipher also disables beacon
+  protection key support.
+
+```sh
+echo 'add limited 02:00:00:00:01:01 iftype_disable=ap cipher_disable=ccmp,bip_cmac' > /sys/kernel/debug/vwifi/control
+```
 
 For example, with `vw_phy1` connected to the first AP, trigger a roam to a
 second AP and disconnect during the handshake window.

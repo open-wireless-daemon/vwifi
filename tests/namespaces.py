@@ -17,6 +17,37 @@ def name_interface(ns: str, name: str) -> None:
 
 
 machine.succeed("insmod /etc/vwifi.ko station=0 fw_roam=1")
+with subtest("Restrict modes and ciphers on individual radios"):
+    machine.succeed("ip netns add caps")
+    add = "add limited 02:00:00:00:02:01"
+    for invalid in ("iftype_disable=unknown", "iftype_disable=ap,station,adhoc",
+                    "cipher_disable=", "cipher_disable=ccmp,",
+                    "cipher_disable=bad", "cipher_disable=tkip cipher_disable=ccmp"):
+        error = machine.fail(ns_command("caps", f"{add} {invalid}") + " 2>&1")
+        assert "Invalid argument" in error, error
+
+    machine.succeed(ns_command("caps", f"{add} iftype_disable=ap,adhoc "
+                               "cipher_disable=ccmp,bip_cmac,gcmp,gcmp_256,ccmp_256,"
+                               "bip_gmac,bip_gmac_256,bip_cmac_256"))
+    name_interface("caps", "client")
+    machine.fail("ip netns exec caps iw dev client set type ibss")
+    limited = machine.succeed("ip netns exec caps iw phy limited info")
+    assert not any(line.strip() == "* AP" for line in limited.splitlines())
+    assert "TKIP (00-0f-ac:2)" in limited
+    assert "BEACON_PROTECTION" not in limited
+
+    machine.succeed(ns_command("caps", "add full 02:00:00:00:02:02"))
+    full = machine.succeed("ip netns exec caps iw phy full info")
+    assert any(line.strip() == "* AP" for line in full.splitlines())
+    assert "BEACON_PROTECTION" in full
+    for suite in (4, 6, 8, 9, 10, 11, 12, 13):
+        selector = f"(00-0f-ac:{suite})"
+        assert selector in full and selector not in limited, selector
+    machine.succeed(ns_command("caps", "add only-ap 02:00:00:00:02:03 "
+                               "iftype_disable=station,adhoc"))
+    machine.succeed("ip netns exec caps iw dev | grep 'type AP'")
+    machine.succeed("ip netns del caps")
+
 with subtest("Create identical radios in two independent namespaces"):
     for ns, channel, freq, subnet in groups:
         machine.succeed(f"ip netns add {ns}", f"ip netns add {ns}-ap")

@@ -42,17 +42,32 @@ MODULE_DESCRIPTION("virtual cfg80211 driver");
 
 #define SCAN_TIMEOUT_MS 100 /*< millisecond */
 
-/* Note: vwifi_cipher_suites is an array of int defining which cipher suites
- * are supported. A pointer to this array and the number of entries is passed
- * on to upper layers.
- */
-static const u32 vwifi_cipher_suites[] = {
-    WLAN_CIPHER_SUITE_WEP40,        WLAN_CIPHER_SUITE_WEP104,
-    WLAN_CIPHER_SUITE_TKIP,         WLAN_CIPHER_SUITE_CCMP,
-    WLAN_CIPHER_SUITE_GCMP,         WLAN_CIPHER_SUITE_GCMP_256,
-    WLAN_CIPHER_SUITE_CCMP_256,     WLAN_CIPHER_SUITE_AES_CMAC,
-    WLAN_CIPHER_SUITE_BIP_GMAC_128, WLAN_CIPHER_SUITE_BIP_GMAC_256,
-    WLAN_CIPHER_SUITE_BIP_CMAC_256,
+/* Names match OWD's hw.conf and tools/hwsim.c. */
+static const char *const vwifi_iftype_names[] = {
+    [NL80211_IFTYPE_STATION] = "station",
+    [NL80211_IFTYPE_AP] = "ap",
+    [NL80211_IFTYPE_ADHOC] = "adhoc",
+    [NL80211_IFTYPE_P2P_CLIENT] = "p2p_client",
+    [NL80211_IFTYPE_P2P_GO] = "p2p_go",
+    [NL80211_IFTYPE_MESH_POINT] = "mesh_point",
+};
+
+static const struct {
+    const char *name;
+    u32 suite;
+    bool management;
+} vwifi_ciphers[] = {
+    {"wep40", WLAN_CIPHER_SUITE_WEP40},
+    {"wep104", WLAN_CIPHER_SUITE_WEP104},
+    {"tkip", WLAN_CIPHER_SUITE_TKIP},
+    {"ccmp", WLAN_CIPHER_SUITE_CCMP},
+    {"gcmp", WLAN_CIPHER_SUITE_GCMP},
+    {"gcmp_256", WLAN_CIPHER_SUITE_GCMP_256},
+    {"ccmp_256", WLAN_CIPHER_SUITE_CCMP_256},
+    {"bip_cmac", WLAN_CIPHER_SUITE_AES_CMAC, true},
+    {"bip_gmac", WLAN_CIPHER_SUITE_BIP_GMAC_128, true},
+    {"bip_gmac_256", WLAN_CIPHER_SUITE_BIP_GMAC_256, true},
+    {"bip_cmac_256", WLAN_CIPHER_SUITE_BIP_CMAC_256, true},
 };
 
 /* The creating namespace owns the radios in a group for their entire
@@ -1756,10 +1771,7 @@ static int vwifi_del_station(struct wiphy *wiphy,
 
 static void vwifi_virtio_scan_complete(struct timer_list *t);
 
-/* Create a virtual interface that has its own wiphy, not shared with other
- * interfaces. The interface mode is set to STA mode. To change the interface
- * type, use the change_virtual_intf() function.
- */
+/* Prefer station mode unless it was disabled for this radio. */
 static int vwifi_interface_add(struct wiphy *wiphy, struct vwifi_group *group)
 {
     struct net_device *ndev;
@@ -1775,7 +1787,12 @@ static int vwifi_interface_add(struct wiphy *wiphy, struct vwifi_group *group)
     vif->group = group;
     vif->wdev.wiphy = wiphy;
     vif->wdev.netdev = ndev;
-    vif->wdev.iftype = NL80211_IFTYPE_STATION;
+    if (wiphy->interface_modes & BIT(NL80211_IFTYPE_STATION))
+        vif->wdev.iftype = NL80211_IFTYPE_STATION;
+    else if (wiphy->interface_modes & BIT(NL80211_IFTYPE_AP))
+        vif->wdev.iftype = NL80211_IFTYPE_AP;
+    else
+        vif->wdev.iftype = NL80211_IFTYPE_ADHOC;
     ndev->ieee80211_ptr = &vif->wdev;
     ndev->netdev_ops = &vwifi_ndev_ops;
     ndev->features |= NETIF_F_HW_CSUM;
@@ -2403,6 +2420,7 @@ static const struct ieee80211_rate vwifi_supported_rates[] = {
  * radio owns its copies for the entire lifetime of the wiphy.
  */
 struct vwifi_bands {
+    u32 ciphers[ARRAY_SIZE(vwifi_ciphers)];
     struct ieee80211_supported_band band_2ghz, band_5ghz;
     struct ieee80211_channel
         channels_2ghz[ARRAY_SIZE(vwifi_supported_channels_2ghz)];
@@ -2511,7 +2529,68 @@ static int vwifi_del_radio(struct vwifi_group *group, const char *name)
     return 0;
 }
 
-static int vwifi_add_radio(struct net *net, const char *name, const u8 *addr)
+/* Parse options before registration. The default interface still needs
+ * a usable type even if additional wdev-only modes are advertised.
+ */
+static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
+{
+    struct vwifi_bands *bands = wiphy_priv(wiphy);
+    char *iftypes = NULL, *ciphers = NULL, *name;
+    unsigned long disabled = 0;
+    unsigned int i;
+
+    while (argc--) {
+        char *list = *argv++;
+        char *key = strsep(&list, "=");
+
+        if (!list)
+            return -EINVAL;
+        if (!iftypes && !strcmp(key, "iftype_disable"))
+            iftypes = list;
+        else if (!ciphers && !strcmp(key, "cipher_disable"))
+            ciphers = list;
+        else
+            return -EINVAL;
+    }
+
+    while ((name = strsep(&iftypes, ","))) {
+        for (i = 0; i < ARRAY_SIZE(vwifi_iftype_names); i++)
+            if (vwifi_iftype_names[i] && !strcmp(name, vwifi_iftype_names[i]))
+                break;
+        if (i == ARRAY_SIZE(vwifi_iftype_names))
+            return -EINVAL;
+        wiphy->interface_modes &= ~BIT(i);
+    }
+    if (!(wiphy->interface_modes &
+          (BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_AP) |
+           BIT(NL80211_IFTYPE_ADHOC))))
+        return -EINVAL;
+
+    while ((name = strsep(&ciphers, ","))) {
+        for (i = 0; i < ARRAY_SIZE(vwifi_ciphers); i++)
+            if (!strcmp(name, vwifi_ciphers[i].name))
+                break;
+        if (i == ARRAY_SIZE(vwifi_ciphers))
+            return -EINVAL;
+        disabled |= BIT(i);
+    }
+
+    wiphy->cipher_suites = bands->ciphers;
+    for (i = 0; i < ARRAY_SIZE(vwifi_ciphers); i++) {
+        if (disabled & BIT(i))
+            continue;
+        bands->ciphers[wiphy->n_cipher_suites++] = vwifi_ciphers[i].suite;
+        if (vwifi_ciphers[i].management)
+            wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_BEACON_PROTECTION);
+    }
+    return 0;
+}
+
+static int vwifi_add_radio(struct net *net,
+                           const char *name,
+                           const u8 *addr,
+                           int argc,
+                           char **argv)
 {
     struct vwifi_group *group = vwifi_group(net);
     struct vwifi_bands *bands;
@@ -2572,10 +2651,10 @@ static int vwifi_add_radio(struct net *net, const char *name, const u8 *addr)
     if (fw_roam)
         wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
     wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
-    wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_BEACON_PROTECTION);
-    wiphy->cipher_suites = vwifi_cipher_suites;
-    wiphy->n_cipher_suites = ARRAY_SIZE(vwifi_cipher_suites);
 
+    err = vwifi_set_capabilities(wiphy, argc, argv);
+    if (err)
+        goto free_wiphy;
     err = wiphy_register(wiphy);
     if (err)
         goto free_wiphy;
@@ -3585,10 +3664,10 @@ static int vwifi_control(struct net *net, int argc, char **argv)
     if (vwifi_virtio_enabled)
         return -EOPNOTSUPP;
 
-    if (argc == 3 && !strcmp(argv[0], "add")) {
+    if (argc >= 3 && !strcmp(argv[0], "add")) {
         if (strlen(argv[2]) != 17 || !mac_pton(argv[2], mac))
             return -EINVAL;
-        return vwifi_add_radio(net, argv[1], mac);
+        return vwifi_add_radio(net, argv[1], mac, argc - 3, argv + 3);
     }
     if (argc == 2 && !strcmp(argv[0], "del"))
         return vwifi_del_radio(group, argv[1]);
@@ -3638,7 +3717,7 @@ static ssize_t vwifi_control_write(struct file *file,
                                    size_t len,
                                    loff_t *pos)
 {
-    char command[192];
+    char command[320];
     char **argv;
     int argc, err;
 
@@ -3704,7 +3783,7 @@ static int __init vwifi_init(void)
             err = -EOVERFLOW;
             break;
         }
-        err = vwifi_add_radio(&init_net, name, addr);
+        err = vwifi_add_radio(&init_net, name, addr, 0, NULL);
         if (err)
             break;
     }
