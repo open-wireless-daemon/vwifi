@@ -1168,10 +1168,32 @@ static void vwifi_csa_count(u8 *ies, size_t len, u8 count)
         ies[ie - ies + 5] = count;
 }
 
+enum vwifi_mgmt_action {
+    VWIFI_MGMT_DROP,
+    VWIFI_MGMT_PASS,
+    VWIFI_MGMT_ACK_ONLY,
+    VWIFI_MGMT_DROP_ACK,
+};
+
+struct vwifi_mgmt_verdict {
+    enum vwifi_mgmt_action action;
+};
+
+static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
+                                                  struct vwifi_vif *dst,
+                                                  const u8 *buf,
+                                                  size_t len);
+
 static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
                                struct vwifi_vif *dst,
                                const u8 *buf,
-                               size_t len);
+                               size_t len)
+{
+    struct vwifi_mgmt_verdict verdict = vwifi_mgmt_match(src, dst, buf, len);
+
+    return verdict.action == VWIFI_MGMT_DROP ||
+           verdict.action == VWIFI_MGMT_ACK_ONLY;
+}
 
 /* Userspace AP MLME subscribes to beacons from neighboring BSSes.
  * Report these directly without populating the receiver's scan cache.
@@ -1376,7 +1398,8 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
     u16 stype = le16_to_cpu(hdr->frame_control) & IEEE80211_FCTL_STYPE;
     struct vwifi_mgmt *dst;
     struct vwifi_radio *last_radio = NULL;
-    bool blocked = false, ack = false;
+    struct vwifi_mgmt_verdict verdict = {.action = VWIFI_MGMT_PASS};
+    bool ack = false;
 
     list_for_each_entry (dst, &src->vif->group->mgmt, list) {
         struct ieee80211_channel *chan;
@@ -1402,14 +1425,17 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
          */
         if (dst->vif->radio != last_radio) {
             last_radio = dst->vif->radio;
-            blocked = vwifi_mgmt_blocked(src->vif, dst->vif, tx->buf, tx->len);
+            verdict = vwifi_mgmt_match(src->vif, dst->vif, tx->buf, tx->len);
         }
-        if (blocked)
+        if (verdict.action == VWIFI_MGMT_DROP)
             continue;
 
         /* A radio ACKs addressed frames independently of userspace watches. */
-        if (!multicast && !vwifi_blocked(dst->vif, src->vif))
+        if (!multicast && verdict.action != VWIFI_MGMT_DROP_ACK &&
+            !vwifi_blocked(dst->vif, src->vif))
             ack = true;
+        if (verdict.action == VWIFI_MGMT_ACK_ONLY)
+            continue;
         dbm = dst->vif->ap_enabled ? vwifi_signal(src->vif, dst->vif)
                                    : vwifi_signal(dst->vif, src->vif);
         if (scan_resp)
@@ -1817,14 +1843,11 @@ static int vwifi_frame_delay(struct vwifi_vif *src,
     return delay;
 }
 
-enum vwifi_mgmt_action {
-    VWIFI_MGMT_DROP,
-    VWIFI_MGMT_PASS,
-};
-
 static const char *const vwifi_mgmt_actions[] = {
     [VWIFI_MGMT_DROP] = "drop",
     [VWIFI_MGMT_PASS] = "pass",
+    [VWIFI_MGMT_ACK_ONLY] = "ack_only",
+    [VWIFI_MGMT_DROP_ACK] = "drop_ack",
 };
 
 /* A NULL endpoint matches any radio in this group. Offsets count from
@@ -1834,7 +1857,7 @@ struct vwifi_mgmt_filter {
     struct list_head list;
     struct vwifi_radio *src, *dst;
     int count;
-    enum vwifi_mgmt_action action;
+    struct vwifi_mgmt_verdict verdict;
     u16 offset;
     u8 subtype;
     u8 len;
@@ -1844,15 +1867,15 @@ struct vwifi_mgmt_filter {
 /* Check eligible receivers under vif_list_lock. A one-shot rule counts
  * matching deliveries, so other channels and destinations do not consume it.
  */
-static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
-                               struct vwifi_vif *dst,
-                               const u8 *buf,
-                               size_t len)
+static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
+                                                  struct vwifi_vif *dst,
+                                                  const u8 *buf,
+                                                  size_t len)
 {
     struct vwifi_mgmt_filter *rule;
 
     if (vwifi_blocked(src, dst))
-        return true;
+        return (struct vwifi_mgmt_verdict) {.action = VWIFI_MGMT_DROP};
 
     list_for_each_entry (rule, &src->group->mgmt_filters, list) {
         if (!rule->count || (rule->src && rule->src != src->radio) ||
@@ -1867,9 +1890,9 @@ static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
         /* Keep a spent rule until the writer clears or replaces it. */
         if (rule->count > 0)
             WRITE_ONCE(rule->count, rule->count - 1);
-        return rule->action == VWIFI_MGMT_DROP;
+        return rule->verdict;
     }
-    return false;
+    return (struct vwifi_mgmt_verdict) {.action = VWIFI_MGMT_PASS};
 }
 
 static void vwifi_purge_mgmt_filters(struct vwifi_group *group,
@@ -7066,7 +7089,7 @@ static int vwifi_set_mgmt_filter(struct vwifi_group *group,
 
         if (action < 0)
             return -EINVAL;
-        filter.action = action;
+        filter.verdict.action = action;
     }
     if (argc < 5 || argc > 7)
         return -EINVAL;
@@ -7279,7 +7302,8 @@ static int vwifi_control_show(struct seq_file *seq, void *unused)
         seq_printf(seq, " %d", READ_ONCE(rule->count));
         if (rule->len)
             seq_printf(seq, " %u %*phN", rule->offset, rule->len, rule->match);
-        seq_printf(seq, " action=%s\n", vwifi_mgmt_actions[rule->action]);
+        seq_printf(seq, " action=%s\n",
+                   vwifi_mgmt_actions[rule->verdict.action]);
     }
     rtnl_unlock();
     mutex_unlock(&vwifi_control_lock);

@@ -101,6 +101,29 @@ EOF""")
                 events.index("MGMT-TX-STATUS freq=2437")), events
         machine.succeed("systemctl stop mgmt-queue", "rmmod vwifi")
 
+    with subtest("Filter an Action frame and its ACK independently"):
+        machine.succeed("insmod /etc/vwifi.ko station=2", "ip link set vw1 up",
+                        "systemd-run --unit=ack-rx iw dev vw1 mgmt dump "
+                        "frame d0 04:09:02:00:00:01 count 2",
+                        "systemd-run --unit=ack-tx wpa_supplicant -d -Dnl80211 "
+                        "-i vw0 -C /run/wpa_supplicant")
+        wait("wpa_cli -i vw0 ping | grep PONG")
+        rx_mac = machine.succeed("cat /sys/class/net/vw1/address").strip()
+        send = (f"wpa_cli -i vw0 raw MGMT_TX {rx_mac} ff:ff:ff:ff:ff:ff "
+                "freq=2412 wait_time=0 action=040902000001")
+        control("mgmt_filter vw_phy0 vw_phy1 d0 1 30 01 action=ack_only")
+        control("mgmt_filter vw_phy0 vw_phy1 d0 1 30 02 action=drop_ack")
+        machine.succeed("iw dev vw1 roc start 2412 5000",
+                        f"{send}01 | grep OK", f"{send}02 | grep OK", f"{send}03 | grep OK")
+        wait("journalctl -u ack-rx | grep '04 09 02 00 00 01 03'")
+        machine.succeed("journalctl -u ack-rx | grep '04 09 02 00 00 01 02'")
+        machine.fail("journalctl -u ack-rx | grep '04 09 02 00 00 01 01'")
+        wait("journalctl -u ack-tx | grep -c 'Frame TX status event' | grep -x 3")
+        check_tx_status(machine.succeed("journalctl -u ack-tx -o cat"), [1, 0, 1])
+        for byte, action in (("01", "ack_only"), ("02", "drop_ack")):
+            machine.succeed(f"grep -Fx 'mgmt_filter vw_phy0 vw_phy1 d0 0 30 {byte} action={action}' {ctl}")
+        machine.succeed("systemctl stop ack-tx", "rmmod vwifi")
+
     with subtest("Receive replies during an off-channel Action frame wait"):
         machine.succeed("insmod /etc/vwifi.ko station=2")
         for index, unit in enumerate(["mgmt-wait", "mgmt-reply"]):
@@ -140,5 +163,5 @@ EOF""")
 except Exception:
     print(machine.execute("journalctl -b -u owd -u btm0 -u btm2 -u mgmt-events "
                           "-u mgmt-tx -u mgmt-rx -u mgmt-queue -u mgmt-wait -u mgmt-reply "
-                          "-u mgmt-listen --no-pager; iw dev; dmesg | tail -60")[1])
+                          "-u mgmt-listen -u ack-rx -u ack-tx --no-pager; iw dev; dmesg | tail -60")[1])
     raise

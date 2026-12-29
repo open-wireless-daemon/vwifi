@@ -302,6 +302,12 @@ rule wins. The source, destination, subtype, offset and bytes identify a
 rule. Writing it again replaces its action and count. Use `action=pass`
 to count deliveries while letting the frame through.
 
+For management transmissions with a TX status, `action=ack_only` prevents
+reception but allows the normal unicast ACK. `action=drop_ack` delivers
+the frame and suppresses the ACK. Neither option creates an extra TX
+status. Broadcasts and frames sent without a listening peer never get
+an ACK. A reverse-direction all-frame drop also suppresses the ACK.
+
 An all-frame drop set with `filter` takes precedence. The local connection
 and roaming paths check Authentication (`b0` in each direction), Association
 Request and Response (`00` and `10`), and Reassociation Request and Response
