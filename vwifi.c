@@ -47,18 +47,10 @@ static const u32 vwifi_cipher_suites[] = {
     WLAN_CIPHER_SUITE_CCMP,
 };
 
-enum vwifi_state { VWIFI_READY, VWIFI_SHUTDOWN };
-
-/* Context for the whole program, so there's only single vwifi_context
- * regardless of the number of virtual interfaces. Fields in the structure
- * are interface-independent.
+/* vif_list_lock protects all lists and their members during packet delivery,
+ * scans and radio removal, including timer callbacks in softirq context.
  */
 struct vwifi_context {
-    /* We may not need this lock because vif_list would not change during
-     * the whole lifetime.
-     */
-    struct mutex lock;
-    enum vwifi_state state;     /**< indicate the program state */
     struct list_head vif_list;  /**< maintaining all interfaces */
     struct list_head ap_list;   /**< maintaining multiple AP */
     struct list_head ibss_list; /**< maintaining all ibss devices */
@@ -111,6 +103,10 @@ struct vwifi_vif {
             struct work_struct ws_connect, ws_disconnect;
             struct work_struct ws_scan, ws_scan_timeout;
 
+            /* Local association state. */
+            u8 *assoc_ie;
+            size_t assoc_ie_len;
+
             /* For quickly finding the AP */
             struct vwifi_vif *ap;
         };
@@ -118,6 +114,8 @@ struct vwifi_vif {
         struct {
             bool ap_enabled;
             bool privacy;
+            bool hidden_ssid;
+            size_t beacon_head_ie_len;
             /* List node for storing AP (vwifi->ap_list is the head),
              * this field is for interface in AP mode.
              */
@@ -490,52 +488,129 @@ static inline s32 rand_int_smooth(s32 low, s32 up, s32 seed)
     return result;
 }
 
-/* Helper function that prepares a structure with self-defined BSS information
- * and "informs" the kernel about the "new" BSS. Most of the code is copied from
- * the upcoming inform_dummy_bss function.
- */
-static void inform_bss(struct vwifi_vif *vif)
+/* Preserve the other half of the template on partial beacon updates. */
+static int vwifi_set_beacon(struct vwifi_vif *vif,
+                            const struct cfg80211_beacon_data *beacon)
 {
+    size_t offset = DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN;
+    size_t head = vif->ap_enabled ? vif->beacon_head_ie_len : 0;
+    size_t tail = vif->ap_enabled ? vif->beacon_ie_len - head : 0;
+
+    if (beacon->head) {
+        if (beacon->head_len < offset)
+            return -EINVAL;
+        head = beacon->head_len - offset;
+    } else if (!vif->ap_enabled) {
+        return -EINVAL;
+    }
+    if (beacon->tail)
+        tail = beacon->tail_len;
+    if (head > IE_MAX_LEN || tail > IE_MAX_LEN - head)
+        return -EMSGSIZE;
+
+    if (beacon->tail)
+        memcpy(vif->beacon_ie + head, beacon->tail, tail);
+    else if (tail)
+        memmove(vif->beacon_ie + head, vif->beacon_ie + vif->beacon_head_ie_len,
+                tail);
+    if (beacon->head)
+        memcpy(vif->beacon_ie, beacon->head + offset, head);
+
+    vif->beacon_head_ie_len = head;
+    vif->beacon_ie_len = head + tail;
+    return 0;
+}
+
+/* The channel pointer must belong to the receiving wiphy. Hidden networks
+ * reveal the SSID in directed probe responses, never in beacons.
+ */
+static struct cfg80211_bss *vwifi_report_ap(struct vwifi_vif *sta,
+                                            struct vwifi_vif *ap,
+                                            bool probe)
+{
+    struct wiphy *wiphy = sta->wdev.wiphy;
+    struct cfg80211_inform_bss data = {
+        .chan = ieee80211_get_channel(wiphy, ap->channel->center_freq),
+        .signal = DBM_TO_MBM(-50),
+        .boottime_ns = ktime_get_boottime_ns(),
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
+        .scan_width = NL80211_BSS_CHAN_WIDTH_20,
+#endif
+    };
+    u16 capability = WLAN_CAPABILITY_ESS;
+    const u8 *ies = ap->beacon_ie;
+    size_t len = ap->beacon_ie_len;
+    u8 response[IE_MAX_LEN + IEEE80211_MAX_SSID_LEN];
+
+    if (!data.chan || (data.chan->flags & IEEE80211_CHAN_DISABLED))
+        return NULL;
+    if (ap->privacy)
+        capability |= WLAN_CAPABILITY_PRIVACY;
+
+    if (ap->hidden_ssid && probe) {
+        const u8 *ssid = cfg80211_find_ie(WLAN_EID_SSID, ies, len);
+        size_t offset, remaining;
+
+        if (!ssid)
+            return NULL;
+        offset = ssid - ies + 2;
+        remaining = len - offset - ssid[1];
+        memcpy(response, ies, offset);
+        response[offset - 1] = ap->ssid_len;
+        memcpy(response + offset, ap->ssid, ap->ssid_len);
+        memcpy(response + offset + ap->ssid_len, ies + offset + ssid[1],
+               remaining);
+        ies = response;
+        len = offset + ap->ssid_len + remaining;
+    }
+
+    return cfg80211_inform_bss_data(
+        wiphy, &data,
+        probe ? CFG80211_BSS_FTYPE_PRESP : CFG80211_BSS_FTYPE_BEACON, ap->bssid,
+        div_u64(data.boottime_ns, 1000), capability, ap->beacon_int / 1024, ies,
+        len, GFP_ATOMIC);
+}
+
+static void inform_bss(struct vwifi_vif *sta)
+{
+    struct cfg80211_scan_request *req = sta->scan_request;
     struct vwifi_vif *ap;
 
+    spin_lock_bh(&vif_list_lock);
     list_for_each_entry (ap, &vwifi->ap_list, ap_list) {
-        struct cfg80211_bss *bss = NULL;
-        struct cfg80211_inform_bss data = {
-            /* the only channel */
-            .chan = &ap->wdev.wiphy->bands[NL80211_BAND_2GHZ]->channels[0],
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
-            .scan_width = NL80211_BSS_CHAN_WIDTH_20,
-#endif
-            .signal = DBM_TO_MBM(rand_int_smooth(-100, -30, jiffies)),
-        };
-        int capability = WLAN_CAPABILITY_ESS;
+        struct cfg80211_bss *bss;
+        bool wildcard = !req->n_ssids, directed = false;
+        int i;
 
-        if (ap->privacy)
-            capability |= WLAN_CAPABILITY_PRIVACY;
+        if (!is_zero_ether_addr(req->bssid) &&
+            !is_broadcast_ether_addr(req->bssid) &&
+            !ether_addr_equal(req->bssid, ap->bssid))
+            continue;
 
-        pr_info("vwifi: %s performs scan, found %s (SSID: %s, BSSID: %pM)\n",
-                vif->ndev->name, ap->ndev->name, ap->ssid, ap->bssid);
-        pr_info("cap = %d, beacon_ie_len = %d\n", capability,
-                ap->beacon_ie_len);
+        for (i = 0; i < req->n_channels; i++) {
+            if (req->channels[i]->center_freq == ap->channel->center_freq)
+                break;
+        }
+        if (i == req->n_channels)
+            continue;
 
-        /* Using the CLOCK_BOOTTIME clock, which remains unaffected by changes
-         * in the system time-of-day clock and includes any time that the
-         * system is suspended.
-         * This clock is suitable for synchronizing the machines in the BSS
-         * using tsf.
-         */
-        u64 tsf = div_u64(ktime_get_boottime_ns(), 1000);
+        for (i = 0; i < req->n_ssids; i++) {
+            const struct cfg80211_ssid *ssid = &req->ssids[i];
 
-        /* It is possible to use cfg80211_inform_bss() instead. */
-        bss = cfg80211_inform_bss_data(
-            vif->wdev.wiphy, &data, CFG80211_BSS_FTYPE_UNKNOWN, ap->bssid, tsf,
-            capability, 100, ap->beacon_ie, ap->beacon_ie_len, GFP_KERNEL);
+            if (!ssid->ssid_len)
+                wildcard = true;
+            else if (ssid->ssid_len == ap->ssid_len &&
+                     !memcmp(ssid->ssid, ap->ssid, ssid->ssid_len))
+                directed = true;
+        }
+        if (!wildcard && !directed)
+            continue;
 
-        /* cfg80211_inform_bss_data() returns cfg80211_bss structure reference
-         * counter of which should be decremented if it is unused.
-         */
-        cfg80211_put_bss(vif->wdev.wiphy, bss);
+        bss = vwifi_report_ap(sta, ap,
+                              directed || (req->n_ssids && !ap->hidden_ssid));
+        cfg80211_put_bss(sta->wdev.wiphy, bss);
     }
+    spin_unlock_bh(&vif_list_lock);
 }
 
 /* Helper function that prepares a structure with self-defined BSS information
@@ -590,75 +665,21 @@ static void ibss_inform_bss(struct vwifi_vif *vif)
     spin_unlock_bh(&vif_list_lock);
 }
 
-static void vwifi_beacon_inform_bss(struct vwifi_vif *ap,
-                                    struct vwifi_vif *sta,
-                                    struct cfg80211_inform_bss *bss_meta,
-                                    int capability,
-                                    u64 tsf)
-{
-    struct cfg80211_bss *bss = NULL;
-    bss_meta->signal = DBM_TO_MBM(rand_int_smooth(-100, -30, jiffies));
-
-    /* It is possible to use cfg80211_inform_bss() instead. */
-    bss = cfg80211_inform_bss_data(sta->wdev.wiphy, bss_meta,
-                                   CFG80211_BSS_FTYPE_BEACON, ap->bssid, tsf,
-                                   capability, ap->beacon_int, ap->beacon_ie,
-                                   ap->beacon_ie_len, GFP_KERNEL);
-
-    /* cfg80211_inform_bss_data() returns cfg80211_bss structure reference
-     * counter of which should be decremented if it is unused.
-     */
-    if (bss)
-        cfg80211_put_bss(sta->wdev.wiphy, bss);
-}
-
-/* The callback function of the beacon timer prepares a structure with
- * custom BSS information and "notifies" the core about the "new"
- * BSS information.
+/* Only associated stations listen between scans. Updating every radio's
+ * cache here would bypass scan frequency and SSID filters.
  */
 static enum hrtimer_restart vwifi_beacon(struct hrtimer *timer)
 {
     struct vwifi_vif *vif = container_of(timer, struct vwifi_vif, beacon_timer);
-
-    if (vif->wdev.iftype != NL80211_IFTYPE_AP &&
-        vif->wdev.iftype != NL80211_IFTYPE_MESH_POINT &&
-        vif->wdev.iftype != NL80211_IFTYPE_ADHOC &&
-        vif->wdev.iftype != NL80211_IFTYPE_OCB)
-        return HRTIMER_NORESTART;
-
-    u64 timestamp = div_u64(ktime_get_boottime_ns(), 1000);
-
-    struct cfg80211_inform_bss bss_meta = {
-        .boottime_ns = ktime_get_boottime_ns(),
-        .chan = vif->channel,
-    };
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
-    switch (vif->bw) {
-    case NL80211_CHAN_WIDTH_5:
-        bss_meta.scan_width = NL80211_BSS_CHAN_WIDTH_5;
-        break;
-    case NL80211_CHAN_WIDTH_10:
-        bss_meta.scan_width = NL80211_BSS_CHAN_WIDTH_10;
-        break;
-    default:
-        bss_meta.scan_width = NL80211_BSS_CHAN_WIDTH_20;
-        break;
-    }
-#endif
-    int capability = WLAN_CAPABILITY_ESS;
-
-    if (vif->privacy)
-        capability |= WLAN_CAPABILITY_PRIVACY;
-
-    spin_lock(&vif_list_lock);
     struct vwifi_vif *sta;
-    list_for_each_entry (sta, &vwifi->vif_list, list) {
-        if (sta->wdev.iftype != NL80211_IFTYPE_STATION)
-            continue;
 
-        vwifi_beacon_inform_bss(vif, sta, &bss_meta, capability, timestamp);
+    spin_lock_bh(&vif_list_lock);
+    list_for_each_entry (sta, &vif->bss_list, bss_list) {
+        struct cfg80211_bss *bss = vwifi_report_ap(sta, vif, false);
+
+        cfg80211_put_bss(sta->wdev.wiphy, bss);
     }
-    spin_unlock(&vif_list_lock);
+    spin_unlock_bh(&vif_list_lock);
 
     /* beacon at next TBTT */
     u64 tsf, until_tbtt;
@@ -841,38 +862,20 @@ static struct net_device_ops vwifi_ndev_ops = {
     .ndo_get_stats = vwifi_ndo_get_stats,
 };
 
-/* Inform the "dummy" BSS to kernel and call cfg80211_scan_done() to finish
- * scan.
- */
 static void vwifi_scan_timeout_work(struct work_struct *w)
 {
     struct vwifi_vif *vif = container_of(w, struct vwifi_vif, ws_scan_timeout);
-    struct cfg80211_scan_info info = {
-        /* if scan was aborted by user (calling cfg80211_ops->abort_scan) or by
-         * any driver/hardware issue - field should be set to "true"
-         */
-        .aborted = false,
-    };
+    struct cfg80211_scan_info info = {};
 
-    /* inform with dummy BSS */
     inform_bss(vif);
     ibss_inform_bss(vif);
 
-    if (mutex_lock_interruptible(&vif->lock))
-        return;
-
-    /* finish scan */
+    mutex_lock(&vif->lock);
     cfg80211_scan_done(vif->scan_request, &info);
-
     vif->scan_request = NULL;
-
     mutex_unlock(&vif->lock);
 }
 
-/* Callback called when the scan timer timeouts. This function just schedules
- * the timeout work and offloads the job of informing "dummy" BSS to kernel
- * onto it.
- */
 static void vwifi_scan_timeout(struct timer_list *t)
 {
     struct vwifi_vif *vif = container_of(t, struct vwifi_vif, scan_timeout);
@@ -883,12 +886,6 @@ static void vwifi_scan_timeout(struct timer_list *t)
 
 static void vwifi_virtio_scan_request(struct vwifi_vif *vif);
 
-/* Scan routine. It simulates a fake BSS scan (in fact, it does nothing) and
- * sets a scan timer to start from then. Once the timer timeouts, the timeout
- * routine vwifi_scan_timeout() will be invoked. This routine schedules a
- * timeout work that informs the kernel about the "dummy" BSS and completes the
- * scan.
- */
 static void vwifi_scan_routine(struct work_struct *w)
 {
     struct vwifi_vif *vif = container_of(w, struct vwifi_vif, ws_scan);
@@ -904,151 +901,159 @@ static void vwifi_scan_routine(struct work_struct *w)
 
     spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
 
-    /* In a real-world driver, BSS scanning would occur here. However, in the
-     * case of viwifi, scanning is not performed because dummy BSS entries are
-     * already stored in the SSID hash table. Instead, a scan timeout is set
-     * after a specific number of jiffies. The timeout worker informs the
-     * kernel about the "dummy" BSS and calls cfg80211_scan_done() to complete
-     * the scan.
-     */
     mod_timer(&vif->scan_timeout, jiffies + msecs_to_jiffies(SCAN_TIMEOUT_MS));
 }
 
 static void vwifi_virtio_connect_request(struct vwifi_vif *vif);
 
-static void vwifi_connect_routine(struct work_struct *w)
-{
-    struct vwifi_vif *vif = container_of(w, struct vwifi_vif, ws_connect);
-    struct vwifi_vif *ap = NULL;
-    struct station_info *sinfo;
-    unsigned long flags;
-
-    spin_lock_irqsave(&vwifi_virtio_lock, flags);
-
-    if (vwifi_virtio_enabled) {
-        spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-        vwifi_virtio_connect_request(vif);
-        return;
-    }
-
-    spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-
-    if (mutex_lock_interruptible(&vif->lock))
-        return;
-
-    /* Finding the AP by request SSID */
-    list_for_each_entry (ap, &vwifi->ap_list, ap_list) {
-        if (!memcmp(ap->ssid, vif->req_ssid, ap->ssid_len)) {
-            pr_info("vwifi: %s is connected to AP %s (SSID: %s, BSSID: %pM)\n",
-                    vif->ndev->name, ap->ndev->name, ap->ssid, ap->bssid);
-
-            if (mutex_lock_interruptible(&ap->lock))
-                return;
-
-            /* AP connection part */
-            sinfo = kmalloc(sizeof(struct station_info), GFP_KERNEL);
-            if (!sinfo)
-                return;
-
-            /* It is safe that we fake the association request IEs
-             * by beacon IEs, since they both possibly have the WPA/RSN IE
-             * which is what the upper user-space program (e.g. hostapd)
-             * cares about.
-             */
-            sinfo->assoc_req_ies = ap->beacon_ie;
-            sinfo->assoc_req_ies_len = ap->beacon_ie_len;
-
-            list_add_tail(&vif->bss_list, &ap->bss_list);
-
-            /* nl80211 will inform the user-space program (e.g. hostapd)
-             * about the newly-associated station via generic netlink
-             * command NL80211_CMD_NEW_STATION for latter processing
-             * (e.g. 4-way handshake).
-             */
-            cfg80211_new_sta(vwifi_sta_device(ap), vif->ndev->dev_addr, sinfo, GFP_KERNEL);
-
-            mutex_unlock(&ap->lock);
-
-            /* STA connection part */
-            cfg80211_connect_result(vif->ndev, ap->bssid, NULL, 0, NULL, 0,
-                                    WLAN_STATUS_SUCCESS, GFP_KERNEL);
-            memcpy(vif->ssid, ap->ssid, ap->ssid_len);
-            memcpy(vif->bssid, ap->bssid, ETH_ALEN);
-            vif->sme_state = SME_CONNECTED;
-            vif->conn_time = jiffies;
-            vif->ap = ap;
-
-            mutex_unlock(&vif->lock);
-
-            kfree(sinfo);
-
-            return;
-        }
-    }
-
-    /* SSID not found */
-    pr_info("vwifi: SSID %s not found\n", vif->req_ssid);
-
-    cfg80211_connect_timeout(vif->ndev, NULL, NULL, 0, GFP_KERNEL,
-                             NL80211_TIMEOUT_SCAN);
-    vif->sme_state = SME_DISCONNECTED;
-    mutex_unlock(&vif->lock);
-}
-
 static void vwifi_virtio_disconnect(struct vwifi_vif *vif);
 
-/* Invoke cfg80211_disconnected() that informs the kernel that disconnect is
- * complete. Overall disconnect may call cfg80211_connect_timeout() if
- * disconnect interrupting connection routine, but for this module let's keep
- * it simple as possible. This routine is called through workqueue, when the
- * kernel asks to disconnect through cfg80211_ops.
- */
+static void vwifi_connect_routine(struct work_struct *w)
+{
+    vwifi_virtio_connect_request(container_of(w, struct vwifi_vif, ws_connect));
+}
+
 static void vwifi_disconnect_routine(struct work_struct *w)
 {
-    struct vwifi_vif *vif = container_of(w, struct vwifi_vif, ws_disconnect);
-    unsigned long flags;
+    vwifi_virtio_disconnect(container_of(w, struct vwifi_vif, ws_disconnect));
+}
 
-    spin_lock_irqsave(&vwifi_virtio_lock, flags);
+/* Local association state is protected by vif_list_lock. */
+static void vwifi_new_sta(struct vwifi_vif *sta)
+{
+    struct station_info sinfo = {
+        .assoc_req_ies = sta->assoc_ie,
+        .assoc_req_ies_len = sta->assoc_ie_len,
+    };
 
-    if (vwifi_virtio_enabled) {
-        spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-        vwifi_virtio_disconnect(vif);
-        return;
+    cfg80211_new_sta(vwifi_sta_device(sta->ap), sta->ndev->dev_addr, &sinfo,
+                     GFP_ATOMIC);
+}
+
+static void vwifi_unlink_sta(struct vwifi_vif *sta)
+{
+    cfg80211_del_sta(vwifi_sta_device(sta->ap), sta->ndev->dev_addr,
+                     GFP_ATOMIC);
+    list_del_init(&sta->bss_list);
+    sta->ap = NULL;
+}
+
+static void vwifi_disconnect_sta(struct vwifi_vif *sta, u16 reason, bool local)
+{
+    vwifi_unlink_sta(sta);
+    sta->sme_state = SME_DISCONNECTED;
+    eth_zero_addr(sta->bssid);
+    kfree(sta->assoc_ie);
+    sta->assoc_ie = NULL;
+    sta->assoc_ie_len = 0;
+    netif_carrier_off(sta->ndev);
+    cfg80211_disconnected(sta->ndev, reason, NULL, 0, local, GFP_ATOMIC);
+}
+
+static void vwifi_link_sta(struct vwifi_vif *sta, struct vwifi_vif *ap)
+{
+    list_add_tail(&sta->bss_list, &ap->bss_list);
+    sta->ap = ap;
+    ether_addr_copy(sta->bssid, ap->bssid);
+    sta->sme_state = SME_CONNECTED;
+    sta->conn_time = sta->active_time = jiffies;
+}
+
+static struct vwifi_vif *vwifi_find_ap(const u8 *ssid,
+                                       size_t len,
+                                       const u8 *bssid,
+                                       struct ieee80211_channel *channel)
+{
+    struct vwifi_vif *ap;
+
+    list_for_each_entry (ap, &vwifi->ap_list, ap_list) {
+        if (bssid && !ether_addr_equal(ap->bssid, bssid))
+            continue;
+        if (channel && channel->center_freq != ap->channel->center_freq)
+            continue;
+        if (len == ap->ssid_len && !memcmp(ssid, ap->ssid, len))
+            return ap;
+    }
+    return NULL;
+}
+
+/* Both a new CONNECT with PREV_BSSID and a firmware decision are
+ * reassociations. Supply a BSS reference so expiry cannot race the event.
+ */
+static void vwifi_roamed(struct vwifi_vif *sta, struct cfg80211_bss *bss)
+{
+    struct cfg80211_roam_info info = {
+        .req_ie = sta->assoc_ie,
+        .req_ie_len = sta->assoc_ie_len,
+    };
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+    info.links[0].bss = bss;
+#else
+    info.bss = bss;
+#endif
+    cfg80211_roamed(sta->ndev, &info, GFP_ATOMIC);
+}
+
+static int vwifi_local_connect(struct vwifi_vif *sta,
+                               struct cfg80211_connect_params *sme)
+{
+    struct cfg80211_bss *bss;
+    struct vwifi_vif *ap;
+    int err = 0;
+    u8 *ie = sme->ie_len ? kmemdup(sme->ie, sme->ie_len, GFP_KERNEL) : NULL;
+
+    if (!ie && sme->ie_len)
+        return -ENOMEM;
+
+    spin_lock_bh(&vif_list_lock);
+    if (sta->ap &&
+        (!sme->prev_bssid || !ether_addr_equal(sta->bssid, sme->prev_bssid))) {
+        err = -EISCONN;
+        goto out;
     }
 
-    spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-
-    pr_info("vwifi: %s disconnected from AP %s\n", vif->ndev->name,
-            vif->ap->ndev->name);
-
-    if (mutex_lock_interruptible(&vif->lock))
-        return;
-
-    /* STA cleanup stuff */
-    cfg80211_disconnected(vif->ndev, vif->disconnect_reason_code, NULL, 0, true,
-                          GFP_KERNEL);
-
-    vif->disconnect_reason_code = 0;
-    vif->sme_state = SME_DISCONNECTED;
-
-    /* AP cleanup stuff */
-    if (vwifi->state != VWIFI_SHUTDOWN) {
-        if (mutex_lock_interruptible(&vif->ap->lock)) {
-            mutex_unlock(&vif->lock);
-            return;
-        }
-
-        if (vif->ap->ap_enabled && !list_empty(&vif->bss_list)) {
-            cfg80211_del_sta(vwifi_sta_device(vif->ap), vif->ndev->dev_addr, GFP_KERNEL);
-            list_del(&vif->bss_list);
-        }
-
-        mutex_unlock(&vif->ap->lock);
-
-        vif->ap = NULL;
+    ap = vwifi_find_ap(sme->ssid, sme->ssid_len, sme->bssid, sme->channel);
+    if (sta->ap && (!ap || ap->privacy != sta->ap->privacy ||
+                    sta->ssid_len != sme->ssid_len ||
+                    memcmp(sta->ssid, sme->ssid, sta->ssid_len))) {
+        err = -ENOENT;
+        goto out;
+    }
+    if (!ap) {
+        cfg80211_connect_timeout(sta->ndev, sme->bssid, NULL, 0, GFP_ATOMIC,
+                                 NL80211_TIMEOUT_SCAN);
+        goto out;
     }
 
-    mutex_unlock(&vif->lock);
+    bss = vwifi_report_ap(sta, ap, true);
+    if (!bss) {
+        err = -ENOENT;
+        goto out;
+    }
+
+    kfree(sta->assoc_ie);
+    sta->assoc_ie = ie;
+    sta->assoc_ie_len = sme->ie_len;
+    ie = NULL;
+    sta->ssid_len = sme->ssid_len;
+    memcpy(sta->ssid, sme->ssid, sme->ssid_len);
+    if (sta->ap) {
+        vwifi_unlink_sta(sta);
+        vwifi_link_sta(sta, ap);
+        vwifi_roamed(sta, bss);
+    } else {
+        vwifi_link_sta(sta, ap);
+        netif_carrier_on(sta->ndev);
+        cfg80211_connect_bss(sta->ndev, ap->bssid, bss, sta->assoc_ie,
+                             sta->assoc_ie_len, NULL, 0, WLAN_STATUS_SUCCESS,
+                             GFP_ATOMIC, NL80211_TIMEOUT_UNSPECIFIED);
+    }
+    vwifi_new_sta(sta);
+out:
+    spin_unlock_bh(&vif_list_lock);
+    kfree(ie);
+    return err;
 }
 
 /* callback called by the kernel when user decided to scan.
@@ -1081,17 +1086,16 @@ static int vwifi_scan(struct wiphy *wiphy,
     return 0;
 }
 
-/* callback called by the kernel when there is need to "connect" to some
- * network. It initializes connection routine through work_struct and exits
- * with 0 if everything is ok. connect routine should be finished with
- * cfg80211_connect_bss()/cfg80211_connect_result()/cfg80211_connect_done() or
- * cfg80211_connect_timeout().
- */
 static int vwifi_connect(struct wiphy *wiphy,
                          struct net_device *dev,
                          struct cfg80211_connect_params *sme)
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
+
+    if (vif->wdev.iftype != NL80211_IFTYPE_STATION)
+        return -EINVAL;
+    if (!READ_ONCE(vwifi_virtio_enabled))
+        return vwifi_local_connect(vif, sme);
 
     if (mutex_lock_interruptible(&vif->lock))
         return -ERESTARTSYS;
@@ -1099,11 +1103,6 @@ static int vwifi_connect(struct wiphy *wiphy,
     if (vif->sme_state != SME_DISCONNECTED) {
         mutex_unlock(&vif->lock);
         return -EBUSY;
-    }
-
-    if (vif->wdev.iftype == NL80211_IFTYPE_AP) {
-        mutex_unlock(&vif->lock);
-        return -EPERM;
     }
 
     vif->sme_state = SME_CONNECTING;
@@ -1118,17 +1117,19 @@ static int vwifi_connect(struct wiphy *wiphy,
     return 0;
 }
 
-/* callback called by the kernel when there is need to "disconnect" from
- * currently connected network. It initializes disconnect routine through
- * work_struct and exits with 0 if everything ok. disconnect routine should
- * call cfg80211_disconnected() to inform the kernel that disconnection is
- * complete.
- */
 static int vwifi_disconnect(struct wiphy *wiphy,
                             struct net_device *dev,
                             u16 reason_code)
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
+
+    if (!READ_ONCE(vwifi_virtio_enabled)) {
+        spin_lock_bh(&vif_list_lock);
+        if (vif->ap)
+            vwifi_disconnect_sta(vif, reason_code, true);
+        spin_unlock_bh(&vif_list_lock);
+        return 0;
+    }
 
     if (mutex_lock_interruptible(&vif->lock))
         return -ERESTARTSYS;
@@ -1153,44 +1154,35 @@ static int vwifi_disconnect(struct wiphy *wiphy,
     return 0;
 }
 
-/* Callback called by the kernel when the user requests information about
- * a specific station. The information includes the number and bytes of
- * transmitted and received packets, signal strength, and timing information
- * such as inactive time and elapsed time since the last connection to an AP.
- * This callback is invoked when the rtnl lock has been acquired.
- */
+/* Return the station end of a local association, from either end. */
+static struct vwifi_vif *vwifi_lookup_sta(struct vwifi_vif *vif, const u8 *mac)
+{
+    struct vwifi_vif *sta;
+
+    if (vif->wdev.iftype == NL80211_IFTYPE_STATION)
+        return vif->ap && ether_addr_equal(vif->bssid, mac) ? vif : NULL;
+    if (vif->ap_enabled) {
+        list_for_each_entry (sta, &vif->bss_list, bss_list)
+            if (ether_addr_equal(sta->ndev->dev_addr, mac))
+                return sta;
+    }
+    return NULL;
+}
+
 static int vwifi_get_station(struct wiphy *wiphy,
                              vwifi_sta_dev *dev,
                              const u8 *mac,
                              struct station_info *sinfo)
 {
     struct vwifi_vif *vif = vwifi_sta_vif(dev);
+    struct vwifi_vif *sta;
 
-    bool found_sta = false;
-    switch (vif->wdev.iftype) {
-    case NL80211_IFTYPE_AP:;
-        struct vwifi_vif *sta_vif = NULL;
-        list_for_each_entry (sta_vif, &vif->bss_list, bss_list) {
-            if (!memcmp(mac, sta_vif->ndev->dev_addr, ETH_ALEN)) {
-                found_sta = true;
-                break;
-            }
-        }
-        if (!memcmp(mac, sta_vif->ndev->dev_addr, ETH_ALEN))
-            found_sta = true;
-        break;
-    case NL80211_IFTYPE_STATION:
-        if (!memcmp(mac, vif->bssid, ETH_ALEN))
-            found_sta = true;
-        break;
-    default:
-        pr_info("vwifi: invalid interface type %u\n",
-                vif->wdev.iftype);
-        return -EINVAL;
+    spin_lock_bh(&vif_list_lock);
+    sta = vwifi_lookup_sta(vif, mac);
+    if (!sta) {
+        spin_unlock_bh(&vif_list_lock);
+        return -ENOENT;
     }
-
-    if (!found_sta)
-        return -ENONET;
 
     sinfo->filled = BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
                     BIT_ULL(NL80211_STA_INFO_RX_PACKETS) |
@@ -1202,20 +1194,15 @@ static int vwifi_get_station(struct wiphy *wiphy,
                     BIT_ULL(NL80211_STA_INFO_RX_BITRATE) |
                     BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
 
-    if (vif->sme_state == SME_CONNECTED) {
-        sinfo->filled |= BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME);
-        sinfo->connected_time =
-            jiffies_to_msecs(jiffies - vif->conn_time) / 1000;
-
-        if (mutex_lock_interruptible(&vif->ap->lock))
-            return -ENONET;
-
-        sinfo->bss_param.beacon_interval =
-            cpu_to_le16(vif->ap->beacon_int / 1024);
+    sinfo->filled |= BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME);
+    sinfo->connected_time = jiffies_to_msecs(jiffies - sta->conn_time) / 1000;
+    sinfo->signal = -50;
+    if (sta == vif) {
+        sinfo->filled |= BIT_ULL(NL80211_STA_INFO_BEACON_SIGNAL_AVG) |
+                         BIT_ULL(NL80211_STA_INFO_BSS_PARAM);
+        sinfo->rx_beacon_signal_avg = sinfo->signal;
+        sinfo->bss_param.beacon_interval = sta->ap->beacon_int / 1024;
         sinfo->bss_param.dtim_period = 1;
-
-        mutex_unlock(&vif->ap->lock);
-        sinfo->bss_param.flags |= BSS_PARAM_FLAGS_SHORT_PREAMBLE;
     }
 
     sinfo->tx_packets = vif->stats.tx_packets;
@@ -1223,9 +1210,8 @@ static int vwifi_get_station(struct wiphy *wiphy,
     sinfo->tx_failed = vif->stats.tx_dropped;
     sinfo->tx_bytes = vif->stats.tx_bytes;
     sinfo->rx_bytes = vif->stats.rx_bytes;
-    /* For CFG80211_SIGNAL_TYPE_MBM, value is expressed in dBm */
-    sinfo->signal = rand_int_smooth(-100, -30, jiffies);
-    sinfo->inactive_time = jiffies_to_msecs(jiffies - vif->active_time);
+    sinfo->inactive_time = jiffies_to_msecs(jiffies - sta->active_time);
+    spin_unlock_bh(&vif_list_lock);
     /*
      * Using 802.11n (HT) as the PHY, configure as follows:
      *
@@ -1264,29 +1250,25 @@ static int vwifi_dump_station(struct wiphy *wiphy,
                               u8 *mac,
                               struct station_info *sinfo)
 {
-    struct vwifi_vif *ap_vif = vwifi_sta_vif(dev);
+    struct vwifi_vif *vif = vwifi_sta_vif(dev);
+    struct vwifi_vif *sta;
+    int ret = -ENOENT;
 
-    pr_info("Dump station at the idx %d\n", idx);
-
-    int ret = -ENONET;
-    struct vwifi_vif *sta_vif = NULL;
-    int i = 0;
-
-    list_for_each_entry (sta_vif, &ap_vif->bss_list, bss_list) {
-        if (i < idx) {
-            ++i;
-            continue;
+    spin_lock_bh(&vif_list_lock);
+    if (vif->ap && !idx) {
+        ether_addr_copy(mac, vif->bssid);
+        ret = 0;
+    } else if (vif->ap_enabled) {
+        list_for_each_entry (sta, &vif->bss_list, bss_list) {
+            if (idx--)
+                continue;
+            ether_addr_copy(mac, sta->ndev->dev_addr);
+            ret = 0;
+            break;
         }
-        break;
     }
-
-    if (sta_vif == ap_vif)
-        return ret;
-
-    ret = 0;
-
-    memcpy(mac, sta_vif->ndev->dev_addr, ETH_ALEN);
-    return vwifi_get_station(wiphy, dev, mac, sinfo);
+    spin_unlock_bh(&vif_list_lock);
+    return ret ?: vwifi_get_station(wiphy, dev, mac, sinfo);
 }
 
 static void vwifi_virtio_scan_complete(struct timer_list *t);
@@ -1369,89 +1351,40 @@ static int vwifi_change_iface(struct wiphy *wiphy,
     return 0;
 }
 
-/* Called by the kernel when the user wants to create an Access Point.
- * Currently, it adds an SSID to the SSID table to emulate the AP signal and
- * records the SSID in the vwifi_context.
- */
 static int vwifi_start_ap(struct wiphy *wiphy,
                           struct net_device *ndev,
                           struct cfg80211_ap_settings *settings)
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(ndev);
     struct bss_sta_entry *sta_ent;
-    int ie_offset = DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN;
-    int head_ie_len, tail_ie_len;
-    unsigned long flags;
-    u32 key;
+    int err;
 
-    pr_info("vwifi: %s start acting in AP mode.\n", ndev->name);
-    pr_info("ctrlchn=%d, center=%d, bw=%d, beacon_interval=%d, dtim_period=%d,",
-            settings->chandef.chan->hw_value, settings->chandef.center_freq1,
-            settings->chandef.width, settings->beacon_interval,
-            settings->dtim_period);
-    pr_info("ssid=%s(%zu), auth_type=%d, inactivity_timeout=%d", settings->ssid,
-            settings->ssid_len, settings->auth_type,
-            settings->inactivity_timeout);
-
-    if (settings->ssid == NULL)
+    if (!settings->ssid || !settings->chandef.chan)
         return -EINVAL;
 
-    /* Setting up AP SSID and BSSID */
+    err = vwifi_set_beacon(vif, &settings->beacon);
+    if (err)
+        return err;
+
     vif->ssid_len = settings->ssid_len;
     memcpy(vif->ssid, settings->ssid, settings->ssid_len);
-    memcpy(vif->bssid, vif->ndev->dev_addr, ETH_ALEN);
-
-    /* AP is the head of vif->bss_list */
-    INIT_LIST_HEAD(&vif->bss_list);
-
-    /* Add AP to global ap_list */
-    list_add_tail(&vif->ap_list, &vwifi->ap_list);
-
-    vif->ap_enabled = true;
-
+    ether_addr_copy(vif->bssid, ndev->dev_addr);
     vif->privacy = settings->privacy;
+    vif->hidden_ssid = settings->hidden_ssid != NL80211_HIDDEN_SSID_NOT_IN_USE;
+    vif->channel = settings->chandef.chan;
+    vif->bw = settings->chandef.width;
+    vif->beacon_int = (settings->beacon_interval ?: 100) * 1024ULL;
 
-    /* cfg80211 and some upper user-space programs treat IEs as two-part:
-     * 1. head: 802.11 beacon frame header + beacon IEs before TIM IE
-     * 2. tail: beacon IEs after TIM IE
-     * We combine them and store them in vif->beacon_ie.
-     */
-    head_ie_len = settings->beacon.head_len - ie_offset;
-    tail_ie_len = settings->beacon.tail_len;
-
-    if (likely(head_ie_len + tail_ie_len <= IE_MAX_LEN)) {
-        vif->beacon_ie_len = head_ie_len + tail_ie_len;
-        memset(vif->beacon_ie, 0, IE_MAX_LEN);
-        memcpy(vif->beacon_ie, &settings->beacon.head[ie_offset], head_ie_len);
-        memcpy(vif->beacon_ie + head_ie_len, settings->beacon.tail,
-               tail_ie_len);
-
-        pr_info(
-            "%s: privacy = %x, head_ie_len (before TIM IE) = %d, tail_ie_len = "
-            "%d",
-            __func__, settings->privacy, head_ie_len, tail_ie_len);
-    } else {
-        pr_info("%s: IE exceed %d bytes!\n", __func__, IE_MAX_LEN);
-        return 1;
+    if (READ_ONCE(vwifi_virtio_enabled)) {
+        sta_ent = kmalloc(sizeof(*sta_ent), GFP_KERNEL);
+        if (!sta_ent)
+            return -ENOMEM;
+        ether_addr_copy(sta_ent->mac, ndev->dev_addr);
+        hash_add(vif->bss_sta_table, &sta_ent->node,
+                 vwifi_mac_to_32(sta_ent->mac));
+        vif->bss_sta_table_entry_num++;
     }
 
-    if (settings->chandef.chan) {
-        pr_info("vwifi: %s center freq: %d\n", ndev->name,
-                settings->chandef.chan->center_freq);
-        vif->channel = settings->chandef.chan;
-    }
-
-    if (settings->chandef.width)
-        vif->bw = settings->chandef.width;
-
-    /* Default beacon interval is 100 time units */
-    u64 beacon_int =
-        settings->beacon_interval ? settings->beacon_interval : 100;
-    /* beacon interval in us */
-    vif->beacon_int = beacon_int * 1024;
-
-    /* Initialize hrtimer of beacon */
-    pr_info("vwifi: init beacon_timer.\n");
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
     hrtimer_setup(&vif->beacon_timer, vwifi_beacon, CLOCK_MONOTONIC,
                   HRTIMER_MODE_ABS_SOFT);
@@ -1460,44 +1393,19 @@ static int vwifi_start_ap(struct wiphy *wiphy,
     vif->beacon_timer.function = vwifi_beacon;
 #endif
 
-    if (!hrtimer_is_queued(&vif->beacon_timer)) {
-        u64 tsf, until_tbtt;
-        tsf = ktime_to_us(ktime_get_real());
-        u32 bcn_int = vif->beacon_int;
-        until_tbtt = bcn_int - do_div(tsf, bcn_int);
-
-        hrtimer_start(&vif->beacon_timer,
-                      ns_to_ktime(until_tbtt * NSEC_PER_USEC),
-                      HRTIMER_MODE_REL_SOFT);
-    }
-
-    spin_lock_irqsave(&vwifi_virtio_lock, flags);
-    if (vwifi_virtio_enabled) {
-        spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-
-        sta_ent = kmalloc(sizeof(struct bss_sta_entry), GFP_ATOMIC);
-        if (!sta_ent) {
-            spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-            return 1;
-        }
-
-        memcpy(sta_ent->mac, vif->ndev->dev_addr, ETH_ALEN);
-        key = vwifi_mac_to_32(sta_ent->mac);
-        hash_add(vif->bss_sta_table, &sta_ent->node, key);
-        vif->bss_sta_table_entry_num++;
-
-        return 0;
-    }
-    spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-
+    spin_lock_bh(&vif_list_lock);
+    vif->ap_enabled = true;
+    list_add_tail(&vif->ap_list, &vwifi->ap_list);
+    spin_unlock_bh(&vif_list_lock);
+    netif_carrier_on(ndev);
+    hrtimer_start(&vif->beacon_timer,
+                  ns_to_ktime(vif->beacon_int * NSEC_PER_USEC),
+                  HRTIMER_MODE_REL_SOFT);
     return 0;
 }
 
 static void vwifi_virtio_disconnect_tx(struct vwifi_vif *vif);
 
-/* Called by the kernel when there is a need to "stop" from AP mode. It uses
- * the SSID to remove the AP node from the SSID table.
- */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 2)
 static int vwifi_stop_ap(struct wiphy *wiphy,
                          struct net_device *ndev,
@@ -1507,47 +1415,28 @@ static int vwifi_stop_ap(struct wiphy *wiphy, struct net_device *ndev)
 #endif
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(ndev);
-    struct vwifi_vif *pos = NULL, *safe = NULL;
+    struct vwifi_vif *pos, *safe;
     struct bss_sta_entry *sta_ent;
     struct hlist_node *tmp;
-    unsigned long flags;
     int bkt;
 
-    pr_info("vwifi: %s stop acting in AP mode.\n", ndev->name);
-
-    spin_lock_irqsave(&vwifi_virtio_lock, flags);
-    if (vwifi_virtio_enabled) {
-        spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-        vwifi_virtio_disconnect_tx(vif);
-
-        hash_for_each_safe (vif->bss_sta_table, bkt, tmp, sta_ent, node)
-            kfree(sta_ent);
-        vif->bss_sta_table_entry_num = 0;
-
-        spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-        return 0;
-    }
-
-    spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-
-    if (vwifi->state == VWIFI_SHUTDOWN) {
-        hrtimer_cancel(&vif->beacon_timer);
-
-        /* Destroy bss_list first */
-        list_for_each_entry_safe (pos, safe, &vif->bss_list, bss_list)
-            list_del(&pos->bss_list);
-
-        /* Remove ap from global ap_list */
-        if (mutex_lock_interruptible(&vwifi->lock))
-            return -ERESTARTSYS;
-
-        list_del(&vif->ap_list);
-
-        mutex_unlock(&vwifi->lock);
-    }
-
+    hrtimer_cancel(&vif->beacon_timer);
+    spin_lock_bh(&vif_list_lock);
     vif->ap_enabled = false;
+    list_del_init(&vif->ap_list);
+    list_for_each_entry_safe (pos, safe, &vif->bss_list, bss_list)
+        vwifi_disconnect_sta(pos, WLAN_REASON_DEAUTH_LEAVING, false);
+    spin_unlock_bh(&vif_list_lock);
+    netif_carrier_off(ndev);
 
+    if (READ_ONCE(vwifi_virtio_enabled)) {
+        vwifi_virtio_disconnect_tx(vif);
+        hash_for_each_safe (vif->bss_sta_table, bkt, tmp, sta_ent, node) {
+            hash_del(&sta_ent->node);
+            kfree(sta_ent);
+        }
+        vif->bss_sta_table_entry_num = 0;
+    }
     return 0;
 }
 
@@ -1561,41 +1450,16 @@ static int vwifi_change_beacon(struct wiphy *wiphy,
 )
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(ndev);
-    int ie_offset = DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN;
-    int head_ie_len, tail_ie_len;
+    int err;
 
-    /* cfg80211 and some user-space programs treat IEs as two-part:
-     * 1. head: 802.11 beacon frame header + beacon IEs before TIM IE
-     * 2. tail: beacon IEs after TIM IE
-     * We combine them and store them in vif->beacon_ie.
-     */
+    spin_lock_bh(&vif_list_lock);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
-    head_ie_len = info->beacon.head_len - ie_offset;
-    tail_ie_len = info->beacon.tail_len;
+    err = vwifi_set_beacon(vif, &info->beacon);
 #else
-    head_ie_len = info->head_len - ie_offset;
-    tail_ie_len = info->tail_len;
+    err = vwifi_set_beacon(vif, info);
 #endif
-    if (likely(head_ie_len + tail_ie_len <= IE_MAX_LEN)) {
-        vif->beacon_ie_len = head_ie_len + tail_ie_len;
-        memset(vif->beacon_ie, 0, IE_MAX_LEN);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
-        memcpy(vif->beacon_ie, &info->beacon.head[ie_offset], head_ie_len);
-        memcpy(vif->beacon_ie + head_ie_len, info->beacon.tail, tail_ie_len);
-#else
-        memcpy(vif->beacon_ie, &info->head[ie_offset], head_ie_len);
-        memcpy(vif->beacon_ie + head_ie_len, info->tail, tail_ie_len);
-#endif
-        pr_info(
-            "%s: head_ie_len (before TIM IE) = %d, tail_ie_len = "
-            "%d",
-            __func__, head_ie_len, tail_ie_len);
-    } else {
-        pr_info("%s: IE exceed %d bytes!\n", __func__, IE_MAX_LEN);
-        return 1;
-    }
-
-    return 0;
+    spin_unlock_bh(&vif_list_lock);
+    return err;
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
@@ -1924,12 +1788,6 @@ static int vwifi_leave_ibss(struct wiphy *wiphy, struct net_device *ndev)
     return 0;
 }
 
-/* Structure of functions for FullMAC 80211 drivers. Functions implemented
- * along with fields/flags in the wiphy structure represent driver features.
- * This module can only perform "scan" and "connect". Some functions cannot
- * be implemented alone. For example, with "connect" there should be a
- * corresponding "disconnect" function.
- */
 static struct cfg80211_ops vwifi_cfg_ops = {
     .change_virtual_intf = vwifi_change_iface,
     .scan = vwifi_scan,
@@ -2562,7 +2420,7 @@ static void vwifi_virtio_mgmt_rx_connect_request(
         if (ether_addr_equal(sta_ent->mac, src))
             return;
 
-    sinfo = kmalloc(sizeof(struct station_info), GFP_KERNEL);
+    sinfo = kzalloc(sizeof(struct station_info), GFP_KERNEL);
     if (!sinfo)
         return;
 
@@ -3083,7 +2941,6 @@ static int __init vwifi_init(void)
     if (!vwifi)
         return -ENOMEM;
 
-    mutex_init(&vwifi->lock);
     INIT_LIST_HEAD(&vwifi->vif_list);
     INIT_LIST_HEAD(&vwifi->ap_list);
     INIT_LIST_HEAD(&vwifi->ibss_list);
@@ -3117,7 +2974,6 @@ static int __init vwifi_init(void)
     if (err)
         goto release_netlink;
 
-    vwifi->state = VWIFI_READY;
     return 0;
 
 release_netlink:
@@ -3129,8 +2985,6 @@ free_radios:
 
 static void __exit vwifi_exit(void)
 {
-    vwifi->state = VWIFI_SHUTDOWN;
-
     unregister_virtio_driver(&virtio_vwifi);
     netlink_kernel_release(nl_sk);
     vwifi_free();
