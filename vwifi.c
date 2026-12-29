@@ -870,6 +870,110 @@ static int vwifi_ndo_open(struct net_device *dev)
     return 0;
 }
 
+/* vif_list_lock also protects frame rules and their pending deliveries.
+ * Disconnect discards in-flight frames, deletion also removes the rules.
+ */
+struct vwifi_filter {
+    struct list_head list;
+    struct vwifi_vif *src, *dst;
+    __be16 proto;
+    int delay_ms;
+};
+
+struct vwifi_frame {
+    struct list_head list;
+    struct vwifi_vif *src, *dst;
+    struct sk_buff *skb;
+    unsigned long expires;
+};
+
+#define VWIFI_MAX_PENDING 128
+static LIST_HEAD(vwifi_filters);
+static LIST_HEAD(vwifi_frames);
+static unsigned int vwifi_pending;
+
+static int vwifi_set_filter(struct vwifi_vif *src,
+                            struct vwifi_vif *dst,
+                            u16 proto,
+                            int delay_ms)
+{
+    struct vwifi_filter *rule;
+
+    if (src == dst || delay_ms < -1 || delay_ms > 60000)
+        return -EINVAL;
+
+    list_for_each_entry (rule, &vwifi_filters, list) {
+        if (rule->src != src || rule->dst != dst || rule->proto != htons(proto))
+            continue;
+        if (!delay_ms) {
+            list_del(&rule->list);
+            kfree(rule);
+        } else {
+            rule->delay_ms = delay_ms;
+        }
+        return 0;
+    }
+
+    if (!delay_ms)
+        return 0;
+    rule = kmalloc(sizeof(*rule), GFP_ATOMIC);
+    if (!rule)
+        return -ENOMEM;
+
+    rule->src = src;
+    rule->dst = dst;
+    rule->proto = htons(proto);
+    rule->delay_ms = delay_ms;
+    list_add(&rule->list, &vwifi_filters);
+    return 0;
+}
+
+static int vwifi_frame_delay(struct vwifi_vif *src,
+                             struct vwifi_vif *dst,
+                             __be16 proto)
+{
+    struct vwifi_filter *rule;
+    int delay = 0;
+
+    /* A specific EtherType takes precedence over a wildcard. */
+    list_for_each_entry (rule, &vwifi_filters, list) {
+        if (rule->src != src || rule->dst != dst)
+            continue;
+        if (rule->proto == proto)
+            return rule->delay_ms;
+        if (!rule->proto)
+            delay = rule->delay_ms;
+    }
+    return delay;
+}
+
+static void vwifi_flush_frames(struct vwifi_vif *vif)
+{
+    struct vwifi_frame *frame, *tmp;
+
+    list_for_each_entry_safe (frame, tmp, &vwifi_frames, list) {
+        if (frame->src != vif && frame->dst != vif)
+            continue;
+        list_del(&frame->list);
+        vwifi_pending--;
+        kfree_skb(frame->skb);
+        kfree(frame);
+    }
+}
+
+static void vwifi_purge_filters(struct vwifi_vif *vif)
+{
+    struct vwifi_filter *rule, *tmp;
+
+    vwifi_flush_frames(vif);
+    list_for_each_entry_safe (rule, tmp, &vwifi_filters, list) {
+        if (rule->src == vif || rule->dst == vif) {
+            list_del(&rule->list);
+            kfree(rule);
+        }
+    }
+}
+
 static void vwifi_abort_scan(struct vwifi_vif *vif);
 
 static int vwifi_ndo_stop(struct net_device *dev)
@@ -879,6 +983,9 @@ static int vwifi_ndo_stop(struct net_device *dev)
     netif_stop_queue(dev);
     vwifi_abort_scan(vif);
     cancel_work_sync(&vif->cqm_work);
+    spin_lock_bh(&vif_list_lock);
+    vwifi_flush_frames(vif);
+    spin_unlock_bh(&vif_list_lock);
     return 0;
 }
 
@@ -920,6 +1027,68 @@ static void vwifi_rx(struct vwifi_vif *src,
         dst->stats.rx_dropped++;
 }
 
+static void vwifi_deliver_frames(struct timer_list *timer)
+{
+    struct vwifi_frame *frame;
+
+    spin_lock(&vif_list_lock);
+    while (!list_empty(&vwifi_frames)) {
+        frame = list_first_entry(&vwifi_frames, struct vwifi_frame, list);
+        if (time_before(jiffies, frame->expires)) {
+            mod_timer(timer, frame->expires);
+            break;
+        }
+        list_del(&frame->list);
+        vwifi_pending--;
+        vwifi_rx(frame->src, frame->dst, frame->skb);
+        kfree(frame);
+    }
+    spin_unlock(&vif_list_lock);
+}
+
+static DEFINE_TIMER(vwifi_delivery_timer, vwifi_deliver_frames);
+
+static void vwifi_filters_exit(void)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 84)
+    timer_delete_sync(&vwifi_delivery_timer);
+#else
+    del_timer_sync(&vwifi_delivery_timer);
+#endif
+}
+
+static bool vwifi_queue_frame(struct vwifi_vif *src,
+                              struct vwifi_vif *dst,
+                              struct sk_buff *skb,
+                              unsigned int delay_ms)
+{
+    struct vwifi_frame *frame, *pos;
+
+    if (vwifi_pending >= VWIFI_MAX_PENDING)
+        return false;
+    frame = kmalloc(sizeof(*frame), GFP_ATOMIC);
+    if (!frame)
+        return false;
+
+    skb_dst_drop(skb);
+    frame->src = src;
+    frame->dst = dst;
+    frame->skb = skb;
+    frame->expires = jiffies + msecs_to_jiffies(delay_ms);
+
+    /* Keep equal-deadline frames in transmit order. */
+    list_for_each_entry_reverse(pos, &vwifi_frames, list)
+    {
+        if (time_before_eq(pos->expires, frame->expires))
+            break;
+    }
+    list_add(&frame->list, &pos->list);
+    vwifi_pending++;
+    if (list_is_first(&frame->list, &vwifi_frames))
+        mod_timer(&vwifi_delivery_timer, frame->expires);
+    return true;
+}
+
 static bool vwifi_send(struct vwifi_vif *src,
                        struct vwifi_vif *dst,
                        struct sk_buff *skb)
@@ -928,6 +1097,7 @@ static bool vwifi_send(struct vwifi_vif *src,
     struct vwifi_vif *sta =
         src->wdev.iftype == NL80211_IFTYPE_STATION ? src : dst;
     struct sk_buff *copy;
+    int delay;
 
     if (!netif_running(dst->ndev) ||
         denylist_check(dst->ndev->name, src->ndev->name))
@@ -937,10 +1107,19 @@ static bool vwifi_send(struct vwifi_vif *src,
         (!sta->sta_authorized || !sta->ap_authorized))
         return false;
 
+    delay = vwifi_frame_delay(src, dst, eth->h_proto);
+    if (delay < 0)
+        return false;
+
     copy = skb_copy(skb, GFP_ATOMIC);
     if (!copy)
         return false;
-    vwifi_rx(src, dst, copy);
+    if (!delay)
+        vwifi_rx(src, dst, copy);
+    else if (!vwifi_queue_frame(src, dst, copy, delay)) {
+        kfree_skb(copy);
+        return false;
+    }
 
     src->stats.tx_packets++;
     src->stats.tx_bytes += skb->len;
@@ -1121,6 +1300,7 @@ static void vwifi_unlink_sta(struct vwifi_vif *sta)
 {
     sta->roam_pending = false;
     cancel_delayed_work(&sta->roam_work);
+    vwifi_flush_frames(sta);
     cfg80211_del_sta(vwifi_sta_device(sta->ap), sta->ndev->dev_addr,
                      GFP_ATOMIC);
     list_del_init(&sta->bss_list);
@@ -1687,6 +1867,7 @@ static int vwifi_stop_ap(struct wiphy *wiphy, struct net_device *ndev)
     list_del_init(&vif->ap_list);
     list_for_each_entry_safe (pos, safe, &vif->bss_list, bss_list)
         vwifi_disconnect_sta(pos, WLAN_REASON_DEAUTH_LEAVING, false);
+    vwifi_flush_frames(vif);
     spin_unlock_bh(&vif_list_lock);
     netif_carrier_off(ndev);
 
@@ -1904,6 +2085,7 @@ static void vwifi_delete_interface(struct vwifi_vif *vif)
     spin_lock_bh(&vif_list_lock);
     list_del(&vif->list);
     vwifi_remove_signals(vif);
+    vwifi_purge_filters(vif);
     spin_unlock_bh(&vif_list_lock);
     cancel_work_sync(&vif->cqm_work);
 
@@ -2055,6 +2237,7 @@ static int vwifi_leave_ibss(struct wiphy *wiphy, struct net_device *ndev)
 
     spin_lock_bh(&vif_list_lock);
     list_del_init(&vif->ibss_list);
+    vwifi_flush_frames(vif);
     spin_unlock_bh(&vif_list_lock);
 
     pr_info("vwifi: %s left %.*s\n", ndev->name, (int) vif->ssid_len,
@@ -2161,6 +2344,7 @@ static void vwifi_free(void)
     }
     spin_unlock_bh(&vif_list_lock);
 
+    vwifi_filters_exit();
     kfree(vwifi->denylist);
     kfree(vwifi);
 }
@@ -3250,7 +3434,7 @@ static int vwifi_control(int argc, char **argv)
 {
     struct vwifi_vif *vif, *peer = NULL;
     u8 mac[ETH_ALEN];
-    u16 reason;
+    u16 proto, reason;
     int value = 0;
     int err = -EINVAL;
 
@@ -3270,7 +3454,8 @@ static int vwifi_control(int argc, char **argv)
     vif = vwifi_find_radio(argv[1]);
     if (!vif)
         return -ENODEV;
-    if (argc == 4 && !strcmp(argv[0], "signal")) {
+    if ((argc == 4 && !strcmp(argv[0], "signal")) ||
+        (argc == 5 && !strcmp(argv[0], "filter"))) {
         peer = vwifi_find_radio(argv[2]);
         if (!peer)
             return -ENODEV;
@@ -3294,9 +3479,12 @@ static int vwifi_control(int argc, char **argv)
         vwifi_disconnect_sta(vif, reason, false);
         err = 0;
     } else if (peer) {
-        if (kstrtoint(argv[3], 10, &value))
+        if (kstrtoint(argv[argc - 1], 10, &value))
             goto out;
-        err = vwifi_set_signal(vif, peer, value);
+        if (argc == 4)
+            err = vwifi_set_signal(vif, peer, value);
+        else if (!kstrtou16(argv[3], 0, &proto))
+            err = vwifi_set_filter(vif, peer, proto, value);
     }
 out:
     spin_unlock_bh(&vif_list_lock);
