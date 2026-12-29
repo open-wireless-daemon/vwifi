@@ -698,6 +698,18 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
     return 0;
 }
 
+static int vwifi_frame_delay(struct vwifi_vif *src,
+                             struct vwifi_vif *dst,
+                             __be16 proto);
+
+/* Management exchanges have no EtherType. Only a wildcard drop makes the
+ * transmitter inaudible. Delay and protocol-specific rules affect data only.
+ */
+static bool vwifi_blocked(struct vwifi_vif *src, struct vwifi_vif *dst)
+{
+    return vwifi_frame_delay(src, dst, 0) < 0;
+}
+
 /* The channel pointer must belong to the receiving wiphy. Hidden networks
  * reveal the SSID in directed probe responses, never in beacons.
  */
@@ -719,8 +731,13 @@ static struct cfg80211_bss *vwifi_report_ap(struct vwifi_vif *sta,
     size_t len = ap->beacon_ie_len;
     u8 response[IE_MAX_LEN + IEEE80211_MAX_SSID_LEN];
 
-    if (!data.chan || (data.chan->flags & IEEE80211_CHAN_DISABLED))
+    if (!data.chan || (data.chan->flags & IEEE80211_CHAN_DISABLED) ||
+        vwifi_blocked(ap, sta))
         return NULL;
+
+    /* The station can still hear beacons if its probe cannot reach the AP. */
+    if (probe && vwifi_blocked(sta, ap))
+        probe = false;
     if (ap->privacy)
         capability |= WLAN_CAPABILITY_PRIVACY;
 
@@ -810,7 +827,7 @@ static void ibss_inform_bss(struct vwifi_vif *vif)
         };
         int capability = WLAN_CAPABILITY_IBSS;
 
-        if (!data.chan)
+        if (!data.chan || vwifi_blocked(ibss, vif))
             continue;
         if (ibss->ibss_privacy)
             capability |= WLAN_CAPABILITY_PRIVACY;
@@ -1347,17 +1364,23 @@ static struct vwifi_vif *vwifi_find_ap(struct vwifi_vif *sta,
                                        const u8 *bssid,
                                        struct ieee80211_channel *channel)
 {
-    struct vwifi_vif *ap;
+    struct vwifi_vif *ap, *result = ERR_PTR(-ENOENT);
 
     list_for_each_entry (ap, &sta->group->ap_list, ap_list) {
         if (bssid && !ether_addr_equal(ap->bssid, bssid))
             continue;
         if (channel && channel->center_freq != ap->channel->center_freq)
             continue;
-        if (len == ap->ssid_len && !memcmp(ssid, ap->ssid, len))
+        if (len != ap->ssid_len || memcmp(ssid, ap->ssid, len))
+            continue;
+        /* Association needs both directions. An untargeted request can
+         * still succeed through another AP advertising this SSID.
+         */
+        if (!vwifi_blocked(sta, ap) && !vwifi_blocked(ap, sta))
             return ap;
+        result = ERR_PTR(-ETIMEDOUT);
     }
-    return NULL;
+    return result;
 }
 
 /* Both a new CONNECT with PREV_BSSID and a firmware decision are
@@ -1397,15 +1420,24 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     }
 
     ap = vwifi_find_ap(sta, sme->ssid, sme->ssid_len, sme->bssid, sme->channel);
-    if (sta->ap && (!ap || ap->privacy != sta->ap->privacy ||
-                    sta->ssid_len != sme->ssid_len ||
-                    memcmp(sta->ssid, sme->ssid, sta->ssid_len))) {
-        err = -ENOENT;
+    if (IS_ERR(ap)) {
+        /* Reject a failed reassociation without tearing down the old BSS. */
+        if (sta->ap) {
+            err = PTR_ERR(ap);
+        } else {
+            enum nl80211_timeout_reason reason = NL80211_TIMEOUT_SCAN;
+
+            if (PTR_ERR(ap) == -ETIMEDOUT)
+                reason = NL80211_TIMEOUT_AUTH;
+            cfg80211_connect_timeout(sta->ndev, sme->bssid, NULL, 0, GFP_ATOMIC,
+                                     reason);
+        }
         goto out;
     }
-    if (!ap) {
-        cfg80211_connect_timeout(sta->ndev, sme->bssid, NULL, 0, GFP_ATOMIC,
-                                 NL80211_TIMEOUT_SCAN);
+    if (sta->ap &&
+        (ap->privacy != sta->ap->privacy || sta->ssid_len != sme->ssid_len ||
+         memcmp(sta->ssid, sme->ssid, sta->ssid_len))) {
+        err = -ENOENT;
         goto out;
     }
 
@@ -1452,7 +1484,9 @@ static int vwifi_roam(struct vwifi_vif *sta, const u8 *bssid, int delay_ms)
     if (!sta->ap)
         return -ENOTCONN;
     ap = vwifi_find_ap(sta, sta->ssid, sta->ssid_len, bssid, NULL);
-    if (!ap || ap->privacy != sta->ap->privacy)
+    if (IS_ERR(ap))
+        return PTR_ERR(ap);
+    if (ap->privacy != sta->ap->privacy)
         return -ENOENT;
     if (ap == sta->ap)
         return -EALREADY;
@@ -2224,6 +2258,8 @@ static int vwifi_join_ibss(struct wiphy *wiphy,
         memcpy(vif->bssid, ndev->dev_addr, ETH_ALEN);
         struct vwifi_vif *ibss_vif = NULL;
         list_for_each_entry (ibss_vif, &vif->group->ibss_list, ibss_list) {
+            if (vwifi_blocked(ibss_vif, vif))
+                continue;
             if (ibss_vif->ssid_len == vif->ssid_len &&
                 !memcmp(ibss_vif->ssid, vif->ssid, vif->ssid_len) &&
                 ibss_vif->ibss_chandef.center_freq1 ==

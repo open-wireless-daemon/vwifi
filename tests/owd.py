@@ -96,6 +96,15 @@ try:
         wait("journalctl -u owd | grep 'above=1 signal=-38'")
         machine.succeed("iw dev vw1 cqm rssi off")
 
+    with subtest("A one-way drop prevents roaming and preserves the old link"):
+        for link in ("vw_phy0 vw_phy1", "vw_phy1 vw_phy0"):
+            control(f"filter {link} 0 -1")
+            error = machine.fail(f"bash -c 'echo roam vw_phy1 {ap0} > {ctl}' 2>&1")
+            assert "Connection timed out" in error, error
+            machine.fail(f"ip netns exec ap0 iw dev vw0 station get {sta_mac}")
+            connected(2, ap2, 5180)
+            control(f"filter {link} 0 0")
+
     with subtest("Firmware roam to the other band and reauthorize"):
         control(f"roam vw_phy1 {ap0} 250")
         wait("journalctl -u owd | grep 'new: fw-roaming'")
@@ -140,6 +149,17 @@ try:
         control("del test-radio")
         control("add test-radio 02:00:00:00:00:21")
 
+    with subtest("An IBSS peer is discovered only when its beacons arrive"):
+        control("add ibss-peer 02:00:00:00:00:23")
+        machine.succeed("ip link set vw0 up; iw dev vw1 set type ibss; ip link set vw1 up")
+        machine.succeed("iw dev vw1 ibss join vwifi-ibss 2437")
+        control("filter ibss-peer test-radio 0 -1")
+        assert "02:00:00:00:00:23" not in machine.succeed("iw dev vw0 scan flush")
+        control("filter ibss-peer test-radio 0 0")
+        assert "02:00:00:00:00:23" in machine.succeed("iw dev vw0 scan flush")
+        machine.succeed("iw dev vw1 ibss leave")
+        control("del ibss-peer")
+
     with subtest("Discover a hidden BSS only on its channel with a directed scan"):
         control("add test-ap 02:00:00:00:00:22")
         machine.succeed("""cat >/tmp/hidden.conf <<EOF
@@ -154,9 +174,30 @@ EOF""")
         wait("journalctl -u hidden | grep AP-ENABLED")
         machine.succeed("ip link set vw0 up")
         assert "02:00:00:00:00:22" not in machine.succeed("iw dev vw0 scan freq 2412")
+        control("filter test-ap test-radio 0 -1")
+        probe = "iw dev vw0 scan freq 2437 flush ssid vwifi-hidden"
+        assert "02:00:00:00:00:22" not in machine.succeed(probe)
+        control("filter test-ap test-radio 0 0")
+        # Only the downlink is needed for a beacon. Revealing the SSID
+        # requires a probe request and a response.
+        control("filter test-radio test-ap 0 -1")
+        masked = machine.succeed(probe)
+        assert "02:00:00:00:00:22" in masked and "vwifi-hidden" not in masked
+        control("filter test-radio test-ap 0 0")
         masked = machine.succeed("iw dev vw0 scan freq 2437")
         assert "02:00:00:00:00:22" in masked and "vwifi-hidden" not in masked
         machine.succeed("iw dev vw0 scan freq 2437 ssid vwifi-hidden | grep 'SSID: vwifi-hidden'")
+
+    with subtest("A cached BSS needs a two-way link for association"):
+        for link in ("test-ap test-radio", "test-radio test-ap"):
+            control(f"filter {link} 0 -1")
+            machine.succeed("iw dev vw0 connect vwifi-hidden 2437 02:00:00:00:00:22")
+            machine.fail("iw dev vw1 station get 02:00:00:00:00:21")
+            machine.succeed("iw dev vw0 link | grep 'Not connected'")
+            control(f"filter {link} 0 0")
+
+    with subtest("An EtherType-specific drop allows association"):
+        control("filter test-ap test-radio 0x0800 -1")
         # iw -w can subscribe too late to see an immediate CONNECT event.
         machine.succeed("iw dev vw0 connect vwifi-hidden 2437")
         wait("iw dev vw0 link | grep 'Connected to 02:00:00:00:00:22'")

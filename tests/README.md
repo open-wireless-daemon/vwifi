@@ -101,5 +101,14 @@ echo 'disconnect vw_phy1 3' > "$ctl"
 The roam event goes to the station immediately. The delay controls when
 hostapd learns about the new station and starts its handshake. Omit the delay
 or use `0` for immediate notification, or use `-1` to suppress it entirely.
+
+An all-frame drop (`filter SRC_PHY DST_PHY 0 -1`) also affects discovery and
+association. Dropping AP-to-station traffic hides new beacons and probe
+responses. Dropping the reverse direction still lets the station hear
+beacons, but it cannot probe for a hidden SSID. Earlier scan results may
+remain cached. Association and roaming require both directions to work.
+A blocked roam returns `ETIMEDOUT` and leaves the previous link intact.
+EtherType-specific rules and positive delays only affect data frames.
+
 Frame delay uses a separate queue of up to 128 frames per group.
 Disconnecting a station discards its queued frames and preserves its rules.
