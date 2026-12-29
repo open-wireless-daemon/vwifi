@@ -232,6 +232,7 @@ struct vwifi_vif {
             unsigned long pending_due;
             bool pending_owe;
             bool pending_reassoc;
+            bool pending_had_link;
             enum vwifi_sae_state sae_state;
             struct work_struct sae_work;
 
@@ -1803,20 +1804,19 @@ static bool vwifi_auth_blocked(struct vwifi_vif *sta, struct vwifi_vif *ap)
            vwifi_sme_blocked(ap, sta, IEEE80211_STYPE_AUTH);
 }
 
-static bool vwifi_assoc_req_blocked(struct vwifi_vif *sta, struct vwifi_vif *ap)
+static bool vwifi_assoc_req_blocked(struct vwifi_vif *sta,
+                                    struct vwifi_vif *ap,
+                                    bool reassoc)
 {
-    bool reassoc = sta->ap || sta->pending_reassoc;
-
     return vwifi_sme_blocked(
         sta, ap,
         reassoc ? IEEE80211_STYPE_REASSOC_REQ : IEEE80211_STYPE_ASSOC_REQ);
 }
 
 static bool vwifi_assoc_resp_blocked(struct vwifi_vif *sta,
-                                     struct vwifi_vif *ap)
+                                     struct vwifi_vif *ap,
+                                     bool reassoc)
 {
-    bool reassoc = sta->ap || sta->pending_reassoc;
-
     return vwifi_sme_blocked(
         ap, sta,
         reassoc ? IEEE80211_STYPE_REASSOC_RESP : IEEE80211_STYPE_ASSOC_RESP);
@@ -2352,6 +2352,7 @@ static void vwifi_end_pending(struct vwifi_vif *sta)
     sta->pending_ap = NULL;
     sta->pending_owe = false;
     sta->pending_reassoc = false;
+    sta->pending_had_link = false;
     sta->sae_state = VWIFI_SAE_NONE;
     cfg80211_put_bss(sta->wdev.wiphy, sta->pending_bss);
     sta->pending_bss = NULL;
@@ -2372,7 +2373,7 @@ static void vwifi_fail_connect(struct vwifi_vif *sta, int status)
      * not clear its connected flag. Drop the old link before reporting
      * the failure so userspace can retry without PREV_BSSID.
      */
-    if (sta->pending_reassoc) {
+    if (sta->pending_had_link) {
         eth_zero_addr(sta->bssid);
         netif_carrier_off(sta->ndev);
         cfg80211_disconnected(sta->ndev, WLAN_REASON_DEAUTH_LEAVING, NULL, 0,
@@ -2446,8 +2447,9 @@ static void vwifi_finish_connect(struct vwifi_vif *sta,
      */
     if (bss->channel->center_freq != ap->chandef.chan->center_freq ||
         vwifi_blocked(sta, ap) || vwifi_blocked(ap, sta) ||
-        (!sta->pending_owe && vwifi_assoc_req_blocked(sta, ap)) ||
-        vwifi_assoc_resp_blocked(sta, ap)) {
+        (!sta->pending_owe &&
+         vwifi_assoc_req_blocked(sta, ap, sta->pending_reassoc)) ||
+        vwifi_assoc_resp_blocked(sta, ap, sta->pending_reassoc)) {
         vwifi_fail_connect(sta, -1);
         return;
     }
@@ -2712,7 +2714,8 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
                sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_OWE;
     /* A cached SAE PMKSA uses Open System authentication. */
     bool sae = sme->auth_type == NL80211_AUTHTYPE_SAE;
-    bool invalid_pmkid;
+    bool reassoc = !!sme->prev_bssid;
+    bool invalid_pmkid, had_link;
     u8 *ie = sme->ie_len ? kmemdup(sme->ie, sme->ie_len, GFP_KERNEL) : NULL;
 
     if (!ie && sme->ie_len)
@@ -2774,8 +2777,8 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     if (!sae) {
         bool lost_auth = vwifi_auth_blocked(sta, ap);
 
-        if (lost_auth || vwifi_assoc_req_blocked(sta, ap) ||
-            (!owe && vwifi_assoc_resp_blocked(sta, ap))) {
+        if (lost_auth || vwifi_assoc_req_blocked(sta, ap, reassoc) ||
+            (!owe && vwifi_assoc_resp_blocked(sta, ap, reassoc))) {
             enum nl80211_timeout_reason reason =
                 lost_auth ? NL80211_TIMEOUT_AUTH : NL80211_TIMEOUT_ASSOC;
 
@@ -2801,10 +2804,9 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
      * disconnect event. The new AP owns any pending exchange, so the
      * old AP can go away while userspace completes SAE or OWE.
      */
-    if (sta->ap) {
-        sta->pending_reassoc = owe || sae || invalid_pmkid;
+    had_link = !!sta->ap;
+    if (had_link)
         vwifi_unlink_sta(sta);
-    }
     kfree(sta->assoc_ie);
     sta->assoc_ie = ie;
     sta->assoc_ie_len = sme->ie_len;
@@ -2813,6 +2815,8 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     sta->ssid_len = sme->ssid_len;
     memcpy(sta->ssid, sme->ssid, sme->ssid_len);
     if (owe || sae || invalid_pmkid) {
+        sta->pending_reassoc = reassoc;
+        sta->pending_had_link = had_link;
         vwifi_begin_pending(sta, ap, bss);
         if (invalid_pmkid) {
             vwifi_fail_connect(sta, VWIFI_STATUS_INVALID_PMKID);
@@ -2849,8 +2853,8 @@ static int vwifi_roam(struct vwifi_vif *sta, const u8 *bssid, int delay_ms)
         return -ENOENT;
     if (ap == sta->ap)
         return -EALREADY;
-    if (vwifi_auth_blocked(sta, ap) || vwifi_assoc_req_blocked(sta, ap) ||
-        vwifi_assoc_resp_blocked(sta, ap))
+    if (vwifi_auth_blocked(sta, ap) || vwifi_assoc_req_blocked(sta, ap, true) ||
+        vwifi_assoc_resp_blocked(sta, ap, true))
         return -ETIMEDOUT;
 
     bss = vwifi_report_ap(sta, ap, true);
