@@ -147,12 +147,24 @@ vht_oper_centr_freq_seg0_idx=42""")
         wait("iwctl station vw1 show | grep -E 'State +disconnected'")
 
     with subtest("Connect with WPA2-PSK and required management frame protection"):
-        start_ap(3, 11, ssid="vwifi-pmf", ieee80211w=2)
+        start_ap(3, 11, ssid="vwifi-pmf", ieee80211w=2, extra="ocv=1")
         machine.succeed("iwctl station vw1 scan")
         wait("iwctl station vw1 get-networks | grep vwifi-pmf")
         machine.succeed("timeout 20 iwctl --passphrase test-passphrase station vw1 connect vwifi-pmf")
         connected(3, "00:76:77:33:00:00", 2462)
         machine.succeed(f"hostapd_cli -i vw3 sta {sta_mac} | grep -F '[MFP]'")
+
+    with subtest("Follow the AP to channel 2 without reassociating"):
+        machine.succeed("hostapd_cli -i vw3 chan_switch 5 2417 | grep -x OK")
+        wait("journalctl -u ap3 | grep 'AP-CSA-FINISHED freq=2417'")
+        wait("journalctl -u owd | grep 'Channel switch event, frequency: 2417'")
+        connected(3, "00:76:77:33:00:00", 2417)
+        machine.succeed("ip netns exec ap3 iw dev vw3 info | grep 'channel 2 (2417 MHz)'")
+        scan = machine.succeed("iw dev vw1 scan freq 2417 2462 flush")
+        assert scan.count("BSS 00:76:77:33:00:00") == 1 and "freq: 2417" in scan, scan
+        machine.fail("journalctl -u ap3 | grep AP-STA-DISCONNECTED")
+        # Stop the AP during the next countdown.
+        machine.succeed("hostapd_cli -i vw3 chan_switch 100 2437 | grep -x OK")
         machine.succeed("iwctl station vw1 disconnect", "systemctl stop ap3")
 
     for index, cipher in enumerate(("GCMP", "GCMP-256", "CCMP-256"), 4):

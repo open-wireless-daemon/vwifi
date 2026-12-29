@@ -34,6 +34,8 @@ OWD and scan for a neighbor while the AP continues to run.
 
 A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
+The AP switches channels while the station stays connected. The test
+also stops the AP during a second channel switch countdown.
 Three more APs each offer a single pairwise cipher. The test checks
 connectivity after negotiating GCMP, GCMP-256 and CCMP-256 in turn.
 An Extended Key ID connection starts in pairwise slot 1. The test

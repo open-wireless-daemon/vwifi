@@ -135,6 +135,14 @@ struct vwifi_beacon {
     u8 probe_ie[2 * IE_MAX_LEN + 2 + IEEE80211_MAX_SSID_LEN];
 };
 
+struct vwifi_csa {
+    struct work_struct work;
+    struct cfg80211_chan_def chandef;
+    struct vwifi_beacon *after;
+    u8 count;
+    bool block_tx, starting, finishing;
+};
+
 /* Virtual interface pointed to by netdev_priv(). Fields in the structure are
  * interface-dependent. Every interface has its own vwifi_vif, regardless of the
  * interface mode (STA, AP, IBSS...).
@@ -212,8 +220,7 @@ struct vwifi_vif {
             /* beacon interval in us */
             u64 beacon_int;
             struct hrtimer beacon_timer;
-            struct ieee80211_channel *channel;
-            enum nl80211_chan_width bw;
+            struct cfg80211_chan_def chandef;
         };
         /* Structure for IBSS(ad hoc) mode */
         struct {
@@ -231,6 +238,7 @@ struct vwifi_vif {
     struct timer_list scan_complete;
     u8 req_bssid[ETH_ALEN];
     struct vwifi_beacon beacon;
+    struct vwifi_csa csa;
 
     /* Store all STAs in the same BSS, right now only used when virtio enabled
      */
@@ -841,7 +849,7 @@ static struct cfg80211_bss *vwifi_report_ap(struct vwifi_vif *sta,
 {
     struct wiphy *wiphy = sta->wdev.wiphy;
     struct cfg80211_inform_bss data = {
-        .chan = ieee80211_get_channel(wiphy, ap->channel->center_freq),
+        .chan = ieee80211_get_channel(wiphy, ap->chandef.chan->center_freq),
         .signal = DBM_TO_MBM(vwifi_signal(sta, ap)),
         .boottime_ns = ktime_get_boottime_ns(),
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
@@ -891,7 +899,7 @@ static void inform_bss(struct vwifi_vif *sta)
             continue;
 
         for (i = 0; i < req->n_channels; i++) {
-            if (req->channels[i]->center_freq == ap->channel->center_freq)
+            if (req->channels[i]->center_freq == ap->chandef.chan->center_freq)
                 break;
         }
         if (i == req->n_channels)
@@ -1045,6 +1053,30 @@ static void vwifi_ibss_work(struct work_struct *work)
     spin_unlock_bh(&vif_list_lock);
 }
 
+/* A queued notification can outlive a disconnect or the removal of a
+ * group interface. Pin its netdev until the worker rechecks the state.
+ */
+static void vwifi_queue_csa(struct vwifi_vif *vif)
+{
+    dev_hold(vif->ndev);
+    if (!schedule_work(&vif->csa.work))
+        dev_put(vif->ndev);
+}
+
+/* The generated Probe Response may have different IE offsets than the
+ * beacon or a complete template supplied by userspace.
+ */
+static void vwifi_csa_count(u8 *ies, size_t len, u8 count)
+{
+    const u8 *ie = cfg80211_find_ie(WLAN_EID_CHANNEL_SWITCH, ies, len);
+
+    if (ie && ie[1] == 3)
+        ies[ie - ies + 4] = count;
+    ie = cfg80211_find_ie(WLAN_EID_EXT_CHANSWITCH_ANN, ies, len);
+    if (ie && ie[1] == 4)
+        ies[ie - ies + 5] = count;
+}
+
 /* Only associated stations listen between scans. Updating every radio's
  * cache here would bypass scan frequency and SSID filters.
  */
@@ -1058,6 +1090,17 @@ static enum hrtimer_restart vwifi_beacon(struct hrtimer *timer)
         struct cfg80211_bss *bss = vwifi_report_ap(sta, vif, false);
 
         cfg80211_put_bss(sta->wdev.wiphy, bss);
+    }
+    if (vif->csa.after && vif->csa.count) {
+        struct vwifi_beacon *bcn = &vif->beacon;
+
+        if (--vif->csa.count) {
+            vwifi_csa_count(bcn->ies, bcn->len, vif->csa.count);
+            vwifi_csa_count(bcn->probe_ie, bcn->probe_ie_len, vif->csa.count);
+        } else {
+            vif->csa.finishing = true;
+            vwifi_queue_csa(vif);
+        }
     }
     spin_unlock_bh(&vif_list_lock);
 
@@ -1138,11 +1181,11 @@ static struct ieee80211_channel *vwifi_mgmt_channel(struct vwifi_mgmt *mgmt)
     if (chan || !mgmt->wdev->netdev)
         return chan;
     if (vif->ap_enabled)
-        return vif->channel;
+        return vif->chandef.chan;
     /* A pending transmission must never retain a peer's channel pointer. */
     if (vif->ap)
         return ieee80211_get_channel(mgmt->wdev->wiphy,
-                                     vif->ap->channel->center_freq);
+                                     vif->ap->chandef.chan->center_freq);
     if (!list_empty(&vif->ibss_list))
         return vif->ibss_chandef.chan;
     return NULL;
@@ -1843,6 +1886,8 @@ static bool vwifi_send(struct vwifi_vif *src,
     if (src->group != dst->group || !netif_running(dst->ndev) ||
         denylist_check(dst, src))
         return false;
+    if (sta->ap && sta->ap->csa.after && sta->ap->csa.block_tx)
+        return false;
     if (vwifi_is_client(sta) && eth->h_proto != htons(ETH_P_PAE) &&
         (!sta->sta_authorized || !sta->ap_authorized))
         return false;
@@ -2109,6 +2154,7 @@ static void vwifi_roam_work(struct work_struct *work)
 
 static void vwifi_unlink_sta(struct vwifi_vif *sta)
 {
+    sta->csa.starting = sta->csa.finishing = false;
     sta->roam_pending = false;
     cancel_delayed_work(&sta->roam_work);
     vwifi_flush_frames(sta);
@@ -2155,7 +2201,7 @@ static struct vwifi_vif *vwifi_find_ap(struct vwifi_vif *sta,
             continue;
         if (bssid && !ether_addr_equal(ap->bssid, bssid))
             continue;
-        if (channel && channel->center_freq != ap->channel->center_freq)
+        if (channel && channel->center_freq != ap->chandef.chan->center_freq)
             continue;
         if (len != ap->ssid_len || memcmp(ssid, ap->ssid, len))
             continue;
@@ -2280,7 +2326,11 @@ static void vwifi_finish_connect(struct vwifi_vif *sta,
     struct cfg80211_bss *bss = sta->pending_bss;
     u8 *combined = NULL;
 
-    if (vwifi_blocked(sta, ap) || vwifi_blocked(ap, sta)) {
+    /* The BSS held at the start of the exchange can be on the old
+     * channel if this AP completed a switch while userspace replied.
+     */
+    if (bss->channel->center_freq != ap->chandef.chan->center_freq ||
+        vwifi_blocked(sta, ap) || vwifi_blocked(ap, sta)) {
         vwifi_fail_connect(sta, -1);
         return;
     }
@@ -2733,6 +2783,7 @@ static int vwifi_del_station(struct wiphy *wiphy,
 }
 
 static void vwifi_virtio_scan_complete(struct timer_list *t);
+static void vwifi_csa_work(struct work_struct *work);
 
 static void vwifi_init_vif(struct vwifi_vif *vif,
                            struct wiphy *wiphy,
@@ -2764,6 +2815,7 @@ static void vwifi_init_vif(struct vwifi_vif *vif,
     INIT_WORK(&vif->ws_scan_timeout, vwifi_scan_timeout_work);
     INIT_DELAYED_WORK(&vif->roam_work, vwifi_roam_work);
     INIT_WORK(&vif->cqm_work, vwifi_cqm_work);
+    INIT_WORK(&vif->csa.work, vwifi_csa_work);
     vwifi_mgmt_init(&vif->mgmt, vif, &vif->wdev);
 }
 
@@ -2969,8 +3021,7 @@ static int vwifi_start_ap(struct wiphy *wiphy,
     vif->privacy = settings->privacy;
     vif->ap_control_port = settings->crypto.control_port;
     vif->hidden_ssid = settings->hidden_ssid != NL80211_HIDDEN_SSID_NOT_IN_USE;
-    vif->channel = settings->chandef.chan;
-    vif->bw = settings->chandef.width;
+    vif->chandef = settings->chandef;
     vif->beacon_int = (settings->beacon_interval ?: 100) * 1024ULL;
 
     if (READ_ONCE(vwifi_virtio_enabled)) {
@@ -3002,6 +3053,16 @@ static int vwifi_start_ap(struct wiphy *wiphy,
     return 0;
 }
 
+static bool vwifi_ap_has_radio(struct vwifi_vif *ap, struct vwifi_vif *radio)
+{
+    struct vwifi_vif *sta;
+
+    list_for_each_entry (sta, &ap->bss_list, bss_list)
+        if (sta->radio == radio)
+            return true;
+    return false;
+}
+
 /* Remove a directed Probe Response before its hidden beacon. cfg80211
  * keeps the beacon linked while any responses still refer to it.
  */
@@ -3016,7 +3077,10 @@ static void vwifi_expire_ap(struct vwifi_vif *ap)
 
         if (sta->group != ap->group || sta == ap->radio)
             continue;
-        channel = ieee80211_get_channel(wiphy, ap->channel->center_freq);
+        /* cfg80211_ch_switch_notify moves the associated BSS in place. */
+        if (ap->csa.after && vwifi_ap_has_radio(ap, sta))
+            continue;
+        channel = ieee80211_get_channel(wiphy, ap->chandef.chan->center_freq);
         if (!channel)
             continue;
 
@@ -3039,6 +3103,194 @@ static void vwifi_expire_ap(struct vwifi_vif *ap)
     }
 }
 
+static void vwifi_csa_started(struct net_device *dev,
+                              struct cfg80211_chan_def *chandef,
+                              u8 count,
+                              bool quiet)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
+    cfg80211_ch_switch_started_notify(dev, chandef, count, quiet);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0) && \
+    LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+    cfg80211_ch_switch_started_notify(dev, chandef, 0, count, quiet, 0);
+#else
+    cfg80211_ch_switch_started_notify(dev, chandef, 0, count, quiet);
+#endif
+}
+
+static void vwifi_csa_finished(struct net_device *dev,
+                               struct cfg80211_chan_def *chandef)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+    cfg80211_ch_switch_notify(dev, chandef);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0) && \
+    LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+    cfg80211_ch_switch_notify(dev, chandef, 0, 0);
+#else
+    cfg80211_ch_switch_notify(dev, chandef, 0);
+#endif
+}
+
+/* Never take another radio's wiphy mutex in a cfg80211 callback. Copy
+ * the target to each client using only the client's own channel pointer.
+ */
+static void vwifi_csa_stations(struct vwifi_vif *ap, bool finished)
+{
+    struct vwifi_vif *sta;
+
+    list_for_each_entry (sta, &ap->bss_list, bss_list) {
+        struct vwifi_csa *csa = &sta->csa;
+
+        csa->chandef = ap->csa.chandef;
+        csa->chandef.chan = ieee80211_get_channel(
+            sta->wdev.wiphy, ap->csa.chandef.chan->center_freq);
+        if (!csa->chandef.chan)
+            continue;
+        if (!finished) {
+            csa->starting = true;
+            csa->count = ap->csa.count;
+            csa->block_tx = ap->csa.block_tx;
+        }
+        csa->finishing = finished;
+        vwifi_queue_csa(sta);
+    }
+}
+
+static void vwifi_csa_work(struct work_struct *work)
+{
+    struct vwifi_vif *vif = container_of(work, struct vwifi_vif, csa.work);
+    struct vwifi_csa *csa = &vif->csa;
+    struct wiphy *wiphy = vif->wdev.wiphy;
+    struct cfg80211_chan_def chandef;
+    bool starting, finishing, quiet;
+    u8 count;
+
+    wiphy_lock(wiphy);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
+    mutex_lock(&vif->wdev.mtx);
+#endif
+    spin_lock_bh(&vif_list_lock);
+    starting = csa->starting;
+    finishing = csa->finishing;
+    csa->starting = csa->finishing = false;
+    chandef = csa->chandef;
+    count = csa->count;
+    quiet = csa->block_tx;
+    if (finishing && csa->after) {
+        vwifi_expire_ap(vif);
+        vif->chandef = chandef;
+        vif->beacon = *csa->after;
+        kfree(csa->after);
+        csa->after = NULL;
+        vwifi_csa_stations(vif, true);
+    }
+    spin_unlock_bh(&vif_list_lock);
+
+    /* CONNECT is also delivered asynchronously. A station may still be
+     * waiting for cfg80211 to install its current BSS.
+     */
+    if (vwifi_is_client(vif) &&
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+        !vif->wdev.links[0].client.current_bss)
+#else
+        !vif->wdev.current_bss)
+#endif
+        goto out;
+    if (starting)
+        vwifi_csa_started(vif->ndev, &chandef, count, quiet);
+    if (finishing) {
+        vwifi_csa_finished(vif->ndev, &chandef);
+        /* Replace the cached Probe Response from the old channel too. */
+        spin_lock_bh(&vif_list_lock);
+        if (vif->ap)
+            cfg80211_put_bss(wiphy, vwifi_report_ap(vif, vif->ap, true));
+        spin_unlock_bh(&vif_list_lock);
+    }
+out:
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
+    mutex_unlock(&vif->wdev.mtx);
+#endif
+    wiphy_unlock(wiphy);
+    dev_put(vif->ndev);
+}
+
+static int vwifi_get_channel(struct wiphy *wiphy,
+                             struct wireless_dev *wdev,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+                             unsigned int link_id,
+#endif
+                             struct cfg80211_chan_def *chandef)
+{
+    struct vwifi_vif *vif = wdev_get_vwifi_vif(wdev);
+    int err = 0;
+
+    spin_lock_bh(&vif_list_lock);
+    if (vif->ap_enabled) {
+        *chandef = vif->chandef;
+    } else if (vif->ap) {
+        *chandef = vif->ap->chandef;
+        chandef->chan =
+            ieee80211_get_channel(wiphy, chandef->chan->center_freq);
+        if (!chandef->chan)
+            err = -ENODATA;
+    } else if (!list_empty(&vif->ibss_list)) {
+        *chandef = vif->ibss_chandef;
+    } else {
+        err = -ENODATA;
+    }
+    spin_unlock_bh(&vif_list_lock);
+    return err;
+}
+
+static int vwifi_channel_switch(struct wiphy *wiphy,
+                                struct net_device *ndev,
+                                struct cfg80211_csa_settings *settings)
+{
+    struct vwifi_vif *ap = ndev_get_vwifi_vif(ndev);
+    struct vwifi_csa *csa = &ap->csa;
+    struct vwifi_beacon *after;
+    int err;
+
+    if (!ap->ap_enabled || READ_ONCE(vwifi_virtio_enabled) ||
+        settings->radar_required)
+        return -EOPNOTSUPP;
+    if (csa->after)
+        return -EBUSY;
+
+    /* Both templates belong to the command. Prepare the post-switch
+     * beacon before publishing the countdown on the old channel.
+     */
+    after = kmemdup(&ap->beacon, sizeof(*after), GFP_KERNEL);
+    if (!after)
+        return -ENOMEM;
+    err = vwifi_set_beacon(ap, after, &settings->beacon_after);
+    if (err)
+        goto free;
+
+    spin_lock_bh(&vif_list_lock);
+    err = vwifi_set_beacon(ap, &ap->beacon, &settings->beacon_csa);
+    if (err) {
+        spin_unlock_bh(&vif_list_lock);
+        goto free;
+    }
+    csa->after = after;
+    csa->chandef = settings->chandef;
+    csa->count = settings->count;
+    csa->block_tx = settings->block_tx;
+    vwifi_csa_stations(ap, false);
+    if (!csa->count) {
+        csa->finishing = true;
+        vwifi_queue_csa(ap);
+    }
+    spin_unlock_bh(&vif_list_lock);
+    vwifi_csa_started(ndev, &settings->chandef, settings->count,
+                      settings->block_tx);
+    return 0;
+free:
+    kfree(after);
+    return err;
+}
+
 static void vwifi_virtio_disconnect_tx(struct vwifi_vif *vif);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 2)
@@ -3057,6 +3309,9 @@ static int vwifi_stop_ap(struct wiphy *wiphy, struct net_device *ndev)
 
     hrtimer_cancel(&vif->beacon_timer);
     spin_lock_bh(&vif_list_lock);
+    kfree(vif->csa.after);
+    vif->csa.after = NULL;
+    vif->csa.finishing = false;
     vif->ap_enabled = false;
     list_del_init(&vif->ap_list);
     list_for_each_entry_safe (pos, safe, &vif->pending_stations, pending_list)
@@ -3091,6 +3346,8 @@ static int vwifi_change_beacon(struct wiphy *wiphy,
     struct vwifi_vif *vif = ndev_get_vwifi_vif(ndev);
     int err;
 
+    if (vif->csa.after)
+        return -EBUSY;
     spin_lock_bh(&vif_list_lock);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
     err = vwifi_set_beacon(vif, &vif->beacon, &info->beacon);
@@ -3573,6 +3830,8 @@ static struct cfg80211_ops vwifi_cfg_ops = {
     .start_ap = vwifi_start_ap,
     .stop_ap = vwifi_stop_ap,
     .change_beacon = vwifi_change_beacon,
+    .get_channel = vwifi_get_channel,
+    .channel_switch = vwifi_channel_switch,
     .add_key = vwifi_add_key,
     .get_key = vwifi_get_key,
     .del_key = vwifi_del_key,
@@ -3906,6 +4165,8 @@ static int vwifi_add_radio(struct net *net,
     wiphy->max_scan_ie_len = IE_MAX_LEN;
     wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
     wiphy->flags |= WIPHY_FLAG_NETNS_OK | WIPHY_FLAG_HAVE_AP_SME;
+    wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH;
+    wiphy->max_num_csa_counters = 2;
     wiphy->flags |= WIPHY_FLAG_AP_PROBE_RESP_OFFLOAD;
     wiphy->probe_resp_offload = NL80211_PROBE_RESP_OFFLOAD_SUPPORT_WPS |
                                 NL80211_PROBE_RESP_OFFLOAD_SUPPORT_WPS2;
