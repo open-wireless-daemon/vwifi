@@ -12,6 +12,11 @@
 #include <linux/rtnetlink.h>
 #include <linux/string.h>
 #include <linux/timer.h>
+#if __has_include(<linux/unaligned.h>)
+#include <linux/unaligned.h>
+#else
+#include <asm/unaligned.h>
+#endif
 #include <linux/version.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
@@ -39,6 +44,9 @@ MODULE_DESCRIPTION("virtual cfg80211 driver");
 
 #define MAX_PROBED_SSIDS 69
 #define IE_MAX_LEN 512
+
+#define VWIFI_MAX_PMKIDS 16
+#define VWIFI_STATUS_INVALID_PMKID 53
 
 #define SCAN_TIMEOUT_MS 100 /*< millisecond */
 
@@ -128,6 +136,11 @@ enum vwifi_sae_state {
     VWIFI_SAE_WAIT,
     VWIFI_SAE_STA_OK,
     VWIFI_SAE_AP_OK,
+};
+
+struct vwifi_pmkid {
+    u8 peer[ETH_ALEN] __aligned(2);
+    u8 id[WLAN_PMKID_LEN];
 };
 
 struct vwifi_beacon {
@@ -225,6 +238,8 @@ struct vwifi_vif {
             bool ap_enabled;
             bool ap_control_port;
             bool ap_external_auth;
+            struct vwifi_pmkid pmkids[VWIFI_MAX_PMKIDS];
+            unsigned int n_pmkids;
             struct list_head pending_stations;
             bool privacy;
             bool hidden_ssid;
@@ -2496,6 +2511,110 @@ static void vwifi_sae_work(struct work_struct *work)
     wiphy_unlock(wiphy);
 }
 
+/* The AP SME only needs the identifier. Userspace keeps the PMK and
+ * removes expired entries with DEL_PMKSA, even after disassociation.
+ */
+static unsigned int vwifi_pmkid_index(struct vwifi_vif *ap, const u8 *peer)
+{
+    unsigned int i;
+
+    for (i = 0; i < ap->n_pmkids; i++)
+        if (ether_addr_equal(ap->pmkids[i].peer, peer))
+            break;
+    return i;
+}
+
+static void vwifi_cache_pmkid(struct vwifi_vif *ap,
+                              const u8 *peer,
+                              const u8 *id)
+{
+    unsigned int i = vwifi_pmkid_index(ap, peer);
+
+    /* Keep one entry per peer, evicting the oldest on overflow. */
+    if (i == ARRAY_SIZE(ap->pmkids))
+        i--;
+    else if (i == ap->n_pmkids)
+        ap->n_pmkids++;
+    memmove(ap->pmkids + 1, ap->pmkids, i * sizeof(*ap->pmkids));
+    ether_addr_copy(ap->pmkids[0].peer, peer);
+    memcpy(ap->pmkids[0].id, id, WLAN_PMKID_LEN);
+}
+
+static int vwifi_set_pmksa(struct wiphy *wiphy,
+                           struct net_device *dev,
+                           struct cfg80211_pmksa *pmksa)
+{
+    struct vwifi_vif *ap = ndev_get_vwifi_vif(dev);
+
+    if (!vwifi_is_ap(ap) || !pmksa->bssid || !pmksa->pmkid ||
+        pmksa->pmk_lifetime)
+        return -EOPNOTSUPP;
+    if (!ap->ap_enabled)
+        return -ENETDOWN;
+
+    spin_lock_bh(&vif_list_lock);
+    vwifi_cache_pmkid(ap, pmksa->bssid, pmksa->pmkid);
+    spin_unlock_bh(&vif_list_lock);
+    return 0;
+}
+
+static int vwifi_del_pmksa(struct wiphy *wiphy,
+                           struct net_device *dev,
+                           struct cfg80211_pmksa *pmksa)
+{
+    struct vwifi_vif *ap = ndev_get_vwifi_vif(dev);
+    unsigned int i;
+    int err = -ENOENT;
+
+    if (!vwifi_is_ap(ap) || !pmksa->bssid)
+        return -EOPNOTSUPP;
+
+    spin_lock_bh(&vif_list_lock);
+    i = vwifi_pmkid_index(ap, pmksa->bssid);
+    if (i < ap->n_pmkids &&
+        (!pmksa->pmkid ||
+         !memcmp(ap->pmkids[i].id, pmksa->pmkid, WLAN_PMKID_LEN))) {
+        ap->n_pmkids--;
+        memmove(ap->pmkids + i, ap->pmkids + i + 1,
+                (ap->n_pmkids - i) * sizeof(*ap->pmkids));
+        err = 0;
+    }
+    spin_unlock_bh(&vif_list_lock);
+    return err;
+}
+
+static bool vwifi_match_pmkid(struct vwifi_vif *ap,
+                              const u8 *peer,
+                              const struct cfg80211_connect_params *sme)
+{
+    const struct element *rsn;
+    unsigned int index = vwifi_pmkid_index(ap, peer);
+    unsigned int i, count, pos = 6; /* Version and group cipher */
+
+    if (index == ap->n_pmkids || !sme->ie_len)
+        return false;
+    rsn = cfg80211_find_elem(WLAN_EID_RSN, sme->ie, sme->ie_len);
+    if (!rsn)
+        return false;
+
+    /* Skip the pairwise cipher and AKM lists, then RSN capabilities. */
+    for (i = 0; i < 2; i++) {
+        if (pos + 2 > rsn->datalen)
+            return false;
+        pos += 2 + 4 * get_unaligned_le16(rsn->data + pos);
+    }
+    if (pos + 4 > rsn->datalen)
+        return false;
+    count = get_unaligned_le16(rsn->data + pos + 2);
+    pos += 4;
+    if (pos + count * WLAN_PMKID_LEN > rsn->datalen)
+        return false;
+    for (i = 0; i < count; i++, pos += WLAN_PMKID_LEN)
+        if (!memcmp(ap->pmkids[index].id, rsn->data + pos, WLAN_PMKID_LEN))
+            return true;
+    return false;
+}
+
 static int vwifi_external_auth(struct wiphy *wiphy,
                                struct net_device *dev,
                                struct cfg80211_external_auth_params *params)
@@ -2530,6 +2649,8 @@ static int vwifi_external_auth(struct wiphy *wiphy,
     if (ap && (params->status == WLAN_STATUS_ANTI_CLOG_REQUIRED ||
                params->status == 77))
         goto out;
+    if (ap && !params->status && params->pmkid)
+        vwifi_cache_pmkid(vif, params->bssid, params->pmkid);
     if (params->status) {
         vwifi_fail_connect(sta, params->status);
     } else if (sta->sae_state == (ap ? VWIFI_SAE_STA_OK : VWIFI_SAE_AP_OK)) {
@@ -2554,6 +2675,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
                sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_OWE;
     /* A cached SAE PMKSA uses Open System authentication. */
     bool sae = sme->auth_type == NL80211_AUTHTYPE_SAE;
+    bool invalid_pmkid;
     u8 *ie = sme->ie_len ? kmemdup(sme->ie, sme->ie_len, GFP_KERNEL) : NULL;
 
     if (!ie && sme->ie_len)
@@ -2630,12 +2752,20 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         }
     }
 
+    /* A cache miss is an association rejection. Notify the station
+     * before hostapd can start the handshake with a stale identifier.
+     */
+    invalid_pmkid = sme->auth_type == NL80211_AUTHTYPE_OPEN_SYSTEM &&
+                    sme->crypto.n_akm_suites == 1 &&
+                    sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_SAE &&
+                    !vwifi_match_pmkid(ap, sta->ndev->dev_addr, sme);
+
     /* Once we accept the reassociation, leave the old AP without a
      * disconnect event. The new AP owns any pending exchange, so the
      * old AP can go away while userspace completes SAE or OWE.
      */
     if (sta->ap) {
-        sta->pending_reassoc = owe || sae;
+        sta->pending_reassoc = owe || sae || invalid_pmkid;
         vwifi_unlink_sta(sta);
     }
     kfree(sta->assoc_ie);
@@ -2645,9 +2775,11 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     sta->control_port = sme->crypto.control_port;
     sta->ssid_len = sme->ssid_len;
     memcpy(sta->ssid, sme->ssid, sme->ssid_len);
-    if (owe || sae) {
+    if (owe || sae || invalid_pmkid) {
         vwifi_begin_pending(sta, ap, bss);
-        if (owe) {
+        if (invalid_pmkid) {
+            vwifi_fail_connect(sta, VWIFI_STATUS_INVALID_PMKID);
+        } else if (owe) {
             vwifi_start_owe(sta);
         } else {
             sta->sae_state = VWIFI_SAE_START;
@@ -3484,6 +3616,7 @@ static int vwifi_stop_ap(struct wiphy *wiphy, struct net_device *ndev)
     vif->csa.after = NULL;
     vif->csa.finishing = false;
     vif->ap_enabled = false;
+    vif->n_pmkids = 0;
     list_del_init(&vif->ap_list);
     list_for_each_entry_safe (pos, safe, &vif->pending_stations, pending_list)
         vwifi_fail_connect(pos, -1);
@@ -4004,6 +4137,8 @@ static struct cfg80211_ops vwifi_cfg_ops = {
     .disconnect = vwifi_disconnect,
     .update_owe_info = vwifi_update_owe_info,
     .external_auth = vwifi_external_auth,
+    .set_pmksa = vwifi_set_pmksa,
+    .del_pmksa = vwifi_del_pmksa,
     .get_station = vwifi_get_station,
     .dump_station = vwifi_dump_station,
     .start_ap = vwifi_start_ap,
@@ -4264,6 +4399,7 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
         wiphy->n_iface_combinations = 1;
     }
     wiphy->features |= NL80211_FEATURE_MAC_ON_CREATE | NL80211_FEATURE_SAE;
+    wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AP_PMKSA_CACHING);
 
     wiphy->cipher_suites = bands->ciphers;
     for (i = 0; i < ARRAY_SIZE(vwifi_ciphers); i++) {

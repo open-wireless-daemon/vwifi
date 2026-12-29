@@ -51,6 +51,22 @@ EOF""")
         assert "AKMSuiteSelector=00-0f-ac-8" in details and "[MFP]" in details, details
         machine.succeed("ip addr add 192.0.2.2/24 dev vw1",
                         "ping -I vw1 -c 1 -W 2 192.0.2.1")
+
+        with subtest("Reuse the SAE PMKSA and retry after the AP flushes it"):
+            for flush in (False, True):
+                machine.succeed("iwctl station vw1 disconnect")
+                wait(f"{sta_info} | grep -x FAIL")
+                if flush:
+                    machine.succeed(f"{sae_ap} pmksa_flush | grep -x OK")
+                machine.succeed("timeout 20 iwctl station vw1 connect vwifi-sae")
+                wait(f"{sta_info} | grep AUTHORIZED")
+                if flush:
+                    wait("journalctl -u owd -I | grep 'connect-failed, status: 53'")
+                    machine.succeed(f"{sta_info} | grep '^sae_group='")
+                else:
+                    wait("journalctl -u owd -I | grep 'Skipping SAE by using PMKSA cache'")
+                    machine.fail(f"{sta_info} | grep '^sae_group='")
+                machine.succeed("ping -I vw1 -c 1 -W 2 192.0.2.1")
     except Exception:
         print(machine.execute("journalctl -b -u owd -u sae; iw dev; dmesg | tail -40")[1])
         raise

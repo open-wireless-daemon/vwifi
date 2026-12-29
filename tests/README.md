@@ -76,6 +76,10 @@ The [SAE test](sae.py) starts with no common group. OWD must report
 the rejection before the driver's external authentication timeout.
 The test then enables group 19 and retries with hash-to-element and
 an anti-clogging token. The station joins after both peers report success.
+OWD reconnects using its cached PMKSA, then retries SAE after hostapd
+flushes the AP cache and vwifi reports an invalid PMKID. Each AP keeps
+one identifier per peer for up to 16 peers, discarding the oldest entry
+when full. Hostapd manages expiry. The driver stores no PMK.
 
 The [reassociation tests](reassoc.py) use a BSS Transition Management
 Request to move OWD between two OWE or SAE APs on different channels.
