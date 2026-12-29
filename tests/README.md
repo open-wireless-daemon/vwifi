@@ -63,6 +63,12 @@ The [OWE test](owe.py) connects to an AP that accepts only group 19.
 OWD retries after the AP rejects group 20, then exchanges traffic with
 the AP. Hostapd and OWD generate and process the Diffie-Hellman elements.
 
+The [SAE test](sae.py) requires hash-to-element and an anti-clogging
+token. OWD and hostapd handle external authentication using management
+frames. The station joins after both peers report success. The driver
+supports initial OWE and SAE connections. Reassociation requiring
+another userspace exchange is unsupported.
+
 The [ad-hoc tests](adhoc.py) check that two OWD interfaces join the same
 HT20 IBSS, report one another as connected peers, and notice a departure.
 They run with both an open network and a passphrase.

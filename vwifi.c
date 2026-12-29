@@ -122,6 +122,14 @@ struct vwifi_mgmt {
 /* SME stands for "station management entity" */
 enum sme_state { SME_DISCONNECTED, SME_CONNECTING, SME_CONNECTED };
 
+enum vwifi_sae_state {
+    VWIFI_SAE_NONE,
+    VWIFI_SAE_START,
+    VWIFI_SAE_WAIT,
+    VWIFI_SAE_STA_OK,
+    VWIFI_SAE_AP_OK,
+};
+
 struct vwifi_beacon {
     u16 capability;
     size_t assocresp_ies_len;
@@ -205,6 +213,8 @@ struct vwifi_vif {
             struct delayed_work pending_work;
             unsigned long pending_due;
             bool pending_owe;
+            enum vwifi_sae_state sae_state;
+            struct work_struct sae_work;
 
             /* For quickly finding the AP */
             struct vwifi_vif *ap;
@@ -213,6 +223,7 @@ struct vwifi_vif {
         struct {
             bool ap_enabled;
             bool ap_control_port;
+            bool ap_external_auth;
             struct list_head pending_stations;
             bool privacy;
             bool hidden_ssid;
@@ -1183,6 +1194,9 @@ static struct ieee80211_channel *vwifi_mgmt_channel(struct vwifi_mgmt *mgmt)
     if (vif->ap_enabled)
         return vif->chandef.chan;
     /* A pending transmission must never retain a peer's channel pointer. */
+    if (vif->sae_state != VWIFI_SAE_NONE)
+        return ieee80211_get_channel(
+            mgmt->wdev->wiphy, vif->pending_ap->chandef.chan->center_freq);
     if (vif->ap)
         return ieee80211_get_channel(mgmt->wdev->wiphy,
                                      vif->ap->chandef.chan->center_freq);
@@ -2245,6 +2259,7 @@ static void vwifi_end_pending(struct vwifi_vif *sta)
     list_del_init(&sta->pending_list);
     sta->pending_ap = NULL;
     sta->pending_owe = false;
+    sta->sae_state = VWIFI_SAE_NONE;
     cfg80211_put_bss(sta->wdev.wiphy, sta->pending_bss);
     sta->pending_bss = NULL;
 }
@@ -2400,6 +2415,84 @@ static int vwifi_update_owe_info(struct wiphy *wiphy,
     return ret;
 }
 
+/* nl80211 sets the connection owner's port ID only after .connect returns.
+ * Take the wiphy lock before sending the request. Queue work on the radio so
+ * a removed P2P client need not wait for this lock in .del_virtual_intf.
+ */
+static void vwifi_sae_work(struct work_struct *work)
+{
+    struct vwifi_vif *radio = container_of(work, struct vwifi_vif, sae_work);
+    struct wiphy *wiphy = radio->wdev.wiphy;
+    struct wireless_dev *wdev;
+
+    wiphy_lock(wiphy);
+    spin_lock_bh(&vif_list_lock);
+    list_for_each_entry (wdev, &wiphy->wdev_list, list) {
+        struct vwifi_vif *sta = wdev_get_vwifi_vif(wdev);
+        struct cfg80211_external_auth_params auth = {
+            .action = NL80211_EXTERNAL_AUTH_START,
+            .key_mgmt_suite = WLAN_AKM_SUITE_SAE,
+        };
+
+        if (sta->sae_state != VWIFI_SAE_START)
+            continue;
+        ether_addr_copy(auth.bssid, sta->pending_ap->bssid);
+        auth.ssid.ssid_len = sta->ssid_len;
+        memcpy(auth.ssid.ssid, sta->ssid, sta->ssid_len);
+        sta->sae_state = VWIFI_SAE_WAIT;
+        if (cfg80211_external_auth_request(sta->ndev, &auth, GFP_ATOMIC))
+            vwifi_fail_connect(sta, WLAN_STATUS_UNSPECIFIED_FAILURE);
+    }
+    spin_unlock_bh(&vif_list_lock);
+    wiphy_unlock(wiphy);
+}
+
+static int vwifi_external_auth(struct wiphy *wiphy,
+                               struct net_device *dev,
+                               struct cfg80211_external_auth_params *params)
+{
+    struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
+    struct vwifi_vif *sta = vif;
+    bool ap = vwifi_is_ap(vif);
+    int err = -ENOENT;
+
+    spin_lock_bh(&vif_list_lock);
+    if (ap) {
+        /* In AP mode BSSID identifies the authenticating peer. */
+        list_for_each_entry (sta, &vif->pending_stations, pending_list) {
+            if (ether_addr_equal(sta->ndev->dev_addr, params->bssid))
+                break;
+        }
+        if (list_entry_is_head(sta, &vif->pending_stations, pending_list))
+            goto out;
+    } else if (!sta->pending_ap ||
+               !ether_addr_equal(sta->pending_ap->bssid, params->bssid) ||
+               sta->ssid_len != params->ssid.ssid_len ||
+               memcmp(sta->ssid, params->ssid.ssid, sta->ssid_len)) {
+        goto out;
+    }
+    if (sta->sae_state < VWIFI_SAE_WAIT)
+        goto out;
+
+    err = 0;
+    /* For a token challenge or an unsupported group (IEEE status 77),
+     * hostapd sends a status as well as a frame. Allow the STA to retry.
+     */
+    if (ap && (params->status == WLAN_STATUS_ANTI_CLOG_REQUIRED ||
+               params->status == 77))
+        goto out;
+    if (params->status) {
+        vwifi_fail_connect(sta, params->status);
+    } else if (sta->sae_state == (ap ? VWIFI_SAE_STA_OK : VWIFI_SAE_AP_OK)) {
+        vwifi_finish_connect(sta, sta->pending_ap, NULL, 0);
+    } else {
+        sta->sae_state = ap ? VWIFI_SAE_AP_OK : VWIFI_SAE_STA_OK;
+    }
+out:
+    spin_unlock_bh(&vif_list_lock);
+    return err;
+}
+
 static int vwifi_local_connect(struct vwifi_vif *sta,
                                struct cfg80211_connect_params *sme)
 {
@@ -2408,6 +2501,8 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     int err = 0;
     bool owe = sme->crypto.n_akm_suites &&
                sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_OWE;
+    /* A cached SAE PMKSA uses Open System authentication. */
+    bool sae = sme->auth_type == NL80211_AUTHTYPE_SAE;
     u8 *ie = sme->ie_len ? kmemdup(sme->ie, sme->ie_len, GFP_KERNEL) : NULL;
 
     if (!ie && sme->ie_len)
@@ -2418,7 +2513,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         err = -EBUSY;
         goto out;
     }
-    if (owe && (!sme->ie_len || sta->ap)) {
+    if ((owe && !sme->ie_len) || ((owe || sae) && sta->ap)) {
         /* An asynchronous failure would also clear the current connection
          * in cfg80211. Reject that reassociation before changing any state.
          */
@@ -2453,6 +2548,12 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         goto out;
     }
 
+    if (sae && (!(sme->flags & CONNECT_REQ_EXTERNAL_AUTH_SUPPORT) ||
+                !ap->ap_external_auth || sme->crypto.n_akm_suites != 1 ||
+                sme->crypto.akm_suites[0] != WLAN_AKM_SUITE_SAE)) {
+        err = -EOPNOTSUPP;
+        goto out;
+    }
     bss = vwifi_report_ap(sta, ap, true);
     if (!bss) {
         err = -ENOENT;
@@ -2466,9 +2567,14 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     sta->control_port = sme->crypto.control_port;
     sta->ssid_len = sme->ssid_len;
     memcpy(sta->ssid, sme->ssid, sme->ssid_len);
-    if (owe) {
+    if (owe || sae) {
         vwifi_begin_pending(sta, ap, bss);
-        vwifi_start_owe(sta);
+        if (owe) {
+            vwifi_start_owe(sta);
+        } else {
+            sta->sae_state = VWIFI_SAE_START;
+            schedule_work(&sta->radio->sae_work);
+        }
     } else {
         vwifi_associate(sta, ap, bss, ap->beacon.assocresp_ies,
                         ap->beacon.assocresp_ies_len);
@@ -2803,6 +2909,7 @@ static void vwifi_init_vif(struct vwifi_vif *vif,
     INIT_LIST_HEAD(&vif->pending_list);
     INIT_LIST_HEAD(&vif->pending_stations);
     INIT_DELAYED_WORK(&vif->pending_work, vwifi_pending_timeout);
+    INIT_WORK(&vif->sae_work, vwifi_sae_work);
     INIT_LIST_HEAD(&vif->ibss_list);
     INIT_LIST_HEAD(&vif->ibss_peers);
     INIT_DELAYED_WORK(&vif->ibss_work, vwifi_ibss_work);
@@ -3020,6 +3127,8 @@ static int vwifi_start_ap(struct wiphy *wiphy,
     ether_addr_copy(vif->bssid, ndev->dev_addr);
     vif->privacy = settings->privacy;
     vif->ap_control_port = settings->crypto.control_port;
+    vif->ap_external_auth =
+        settings->flags & NL80211_AP_SETTINGS_EXTERNAL_AUTH_SUPPORT;
     vif->hidden_ssid = settings->hidden_ssid != NL80211_HIDDEN_SSID_NOT_IN_USE;
     vif->chandef = settings->chandef;
     vif->beacon_int = (settings->beacon_interval ?: 100) * 1024ULL;
@@ -3627,6 +3736,7 @@ static void vwifi_delete_interface(struct vwifi_vif *vif)
      */
     cancel_delayed_work_sync(&vif->roam_work);
     unregister_netdev(vif->ndev);
+    cancel_work_sync(&vif->sae_work);
     vwifi_mgmt_deinit(&vif->mgmt);
     cancel_work_sync(&vif->ws_connect);
     cancel_work_sync(&vif->ws_disconnect);
@@ -3825,6 +3935,7 @@ static struct cfg80211_ops vwifi_cfg_ops = {
     .connect = vwifi_connect,
     .disconnect = vwifi_disconnect,
     .update_owe_info = vwifi_update_owe_info,
+    .external_auth = vwifi_external_auth,
     .get_station = vwifi_get_station,
     .dump_station = vwifi_dump_station,
     .start_ap = vwifi_start_ap,
@@ -4084,7 +4195,7 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
         wiphy->iface_combinations = &bands->combination;
         wiphy->n_iface_combinations = 1;
     }
-    wiphy->features |= NL80211_FEATURE_MAC_ON_CREATE;
+    wiphy->features |= NL80211_FEATURE_MAC_ON_CREATE | NL80211_FEATURE_SAE;
 
     wiphy->cipher_suites = bands->ciphers;
     for (i = 0; i < ARRAY_SIZE(vwifi_ciphers); i++) {
