@@ -33,6 +33,16 @@ the PMK supplied by OWD. It checks pairwise and group rekeys, a firmware
 roam to another hostapd AP, port authorization events and traffic. Dropping
 the station's EAPOL replies must cause a connection timeout on both APs.
 
+The [FT-PSK test](ft.py) enables `features=fw_roam,psk_offload` on
+the station. It checks initial FT-PSK associations to two APs in the
+same mobility domain. With device AP SME, hostapd must include the
+mobility domain and initial fast transition elements in
+`assocresp_elements`. The R0KH-ID and R1KH-ID must match the AP's
+`nas_identifier` and `r1_key_holder`. These are identifiers, not keys.
+An FT reassociation requires a fresh response with the target's MIC
+and wrapped keys. The device AP SME path cannot provide that response,
+so `roam` returns `EOPNOTSUPP` and keeps the current link.
+
 A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
 The test toggles the Hotspot 2.0 DGAF Disable bit in the beacon and checks

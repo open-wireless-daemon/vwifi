@@ -2,6 +2,7 @@
 #include <crypto/algapi.h>
 #include <crypto/hash.h>
 #include <crypto/sha1.h>
+#include <crypto/sha2.h>
 #include <linux/debugfs.h>
 #include <linux/etherdevice.h>
 #include <linux/hashtable.h>
@@ -161,6 +162,7 @@ struct vwifi_psk {
     struct cfg80211_bss *bss;
     bool roaming, had_link;
     struct_group(exchange, u8 snonce[32], anonce[32]; u8 ptk[48];
+                 u8 pmk_r1_name[WLAN_PMKID_LEN];
                  u8 tk[WLAN_KEY_LEN_CCMP], gtk[WLAN_KEY_LEN_CCMP];
                  u8 gtk_index;
                  u64 replay;
@@ -2285,12 +2287,16 @@ static struct vwifi_psk *vwifi_psk_new(
 {
     const struct cfg80211_crypto_settings *c = &sme->crypto;
     struct vwifi_psk *psk;
+    bool ft = c->n_akm_suites == 1 && c->akm_suites[0] == WLAN_AKM_SUITE_FT_PSK;
     int err;
 
     if (!wiphy_ext_feature_isset(wiphy,
                                  NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK) ||
         c->wpa_versions != NL80211_WPA_VERSION_2 || c->n_akm_suites != 1 ||
-        c->akm_suites[0] != WLAN_AKM_SUITE_PSK || c->n_ciphers_pairwise != 1 ||
+        (c->akm_suites[0] != WLAN_AKM_SUITE_PSK && !ft) ||
+        (ft && (!(wiphy->flags & WIPHY_FLAG_SUPPORTS_FW_ROAM) ||
+                sme->prev_bssid || sme->auth_type == NL80211_AUTHTYPE_FT)) ||
+        c->n_ciphers_pairwise != 1 ||
         c->ciphers_pairwise[0] != WLAN_CIPHER_SUITE_CCMP ||
         c->cipher_group != WLAN_CIPHER_SUITE_CCMP ||
         sme->mfp == NL80211_MFP_REQUIRED ||
@@ -2304,18 +2310,20 @@ static struct vwifi_psk *vwifi_psk_new(
         return ERR_PTR(-ENOMEM);
     psk->akm = c->akm_suites[0];
     memcpy(psk->pmk, c->psk, sizeof(psk->pmk));
-    psk->prf = crypto_alloc_shash("hmac(sha1)", 0, 0);
+    psk->prf = crypto_alloc_shash(ft ? "hmac(sha256)" : "hmac(sha1)", 0, 0);
     if (IS_ERR(psk->prf)) {
         err = PTR_ERR(psk->prf);
         psk->prf = NULL;
         goto fail;
     }
-    psk->mic = crypto_alloc_shash("hmac(sha1)", 0, 0);
+    psk->mic = crypto_alloc_shash(ft ? "cmac(aes)" : "hmac(sha1)", 0, 0);
     if (IS_ERR(psk->mic)) {
         err = PTR_ERR(psk->mic);
         psk->mic = NULL;
         goto fail;
     }
+    if (ft)
+        return psk;
     err = crypto_shash_setkey(psk->prf, psk->pmk, sizeof(psk->pmk));
     if (!err)
         return psk;
@@ -2338,6 +2346,7 @@ struct vwifi_eapol_key {
 
 enum vwifi_key_info {
     VWIFI_KEY_SHA1 = 2,
+    VWIFI_KEY_CMAC = 3,
     VWIFI_KEY_PAIRWISE = BIT(3),
     VWIFI_KEY_INSTALL = BIT(6),
     VWIFI_KEY_ACK = BIT(7),
@@ -2345,6 +2354,197 @@ enum vwifi_key_info {
     VWIFI_KEY_SECURE = BIT(9),
     VWIFI_KEY_ENCRYPTED = BIT(12),
 };
+
+#define VWIFI_R0KH_MAX_LEN 48
+#define VWIFI_FT_FIXED_LEN (2 + 16 + 2 * 32) /* MIC control, MIC and nonces */
+#define VWIFI_FT_CONTEXT_LEN \
+    (1 + IEEE80211_MAX_SSID_LEN + 2 + 1 + VWIFI_R0KH_MAX_LEN + ETH_ALEN)
+
+/* IEEE 802.11 FT-PSK uses the SHA-256 KDF with a little-endian
+ * counter and output length, both in the HMAC input.
+ */
+static int vwifi_ft_kdf(struct crypto_shash *prf,
+                        const u8 *key,
+                        const char *label,
+                        const u8 *context,
+                        size_t len,
+                        u8 *out,
+                        size_t out_len)
+{
+    u8 input[2 + 6 + VWIFI_FT_CONTEXT_LEN + 2], digest[SHA256_DIGEST_SIZE];
+    size_t label_len = strlen(label), n;
+    u16 counter = 1;
+    int err;
+
+    if (label_len > 6 || len > VWIFI_FT_CONTEXT_LEN)
+        return -EINVAL;
+
+    err = crypto_shash_setkey(prf, key, SHA256_DIGEST_SIZE);
+    if (err)
+        return err;
+    memcpy(input + 2, label, label_len);
+    memcpy(input + 2 + label_len, context, len);
+    put_unaligned_le16(out_len * 8, input + 2 + label_len + len);
+    while (out_len) {
+        put_unaligned_le16(counter++, input);
+        err = crypto_shash_tfm_digest(prf, input, 4 + label_len + len, digest);
+        if (err)
+            break;
+        n = min(out_len, sizeof(digest));
+        memcpy(out, digest, n);
+        out += n;
+        out_len -= n;
+    }
+    memzero_explicit(digest, sizeof(digest));
+    return err;
+}
+
+static bool vwifi_psk_has_ie(const struct element *elem,
+                             const u8 *ies,
+                             size_t len)
+{
+    const struct element *match;
+
+    if (!elem)
+        return false;
+    match = cfg80211_find_elem(elem->id, ies, len);
+    return match && match->datalen == elem->datalen &&
+           !memcmp(match->data, elem->data, elem->datalen);
+}
+
+/* An initial mobility domain association carries the key holder IDs in
+ * the AP's FTIE. The fixed fields (MIC control, MIC and two nonces) are
+ * zero. Never infer either identifier from the BSSID.
+ */
+static int vwifi_ft_derive(struct vwifi_vif *sta)
+{
+    struct vwifi_psk *psk = sta->psk;
+    const struct vwifi_beacon *bcn = &sta->ap->beacon;
+    const struct element *mde, *fte, *elem, *r0kh = NULL, *r1kh = NULL;
+    const u8 *addr = sta->ndev->dev_addr, *sub;
+    size_t sub_len;
+    u8 context[VWIFI_FT_CONTEXT_LEN], *pos;
+    u8 r0[SHA256_DIGEST_SIZE + WLAN_PMKID_LEN], r1[SHA256_DIGEST_SIZE];
+    u8 name[SHA256_DIGEST_SIZE];
+    int err;
+
+    mde = cfg80211_find_elem(WLAN_EID_MOBILITY_DOMAIN, sta->assoc_ie,
+                             sta->assoc_ie_len);
+    fte = cfg80211_find_elem(WLAN_EID_FAST_BSS_TRANSITION, bcn->assocresp_ies,
+                             bcn->assocresp_ies_len);
+    if (!mde || mde->datalen != 3 ||
+        !vwifi_psk_has_ie(mde, bcn->ies, bcn->len) ||
+        !vwifi_psk_has_ie(mde, bcn->assocresp_ies, bcn->assocresp_ies_len) ||
+        !fte || fte->datalen < VWIFI_FT_FIXED_LEN ||
+        memchr_inv(fte->data, 0, VWIFI_FT_FIXED_LEN))
+        return -EINVAL;
+
+    sub = fte->data + VWIFI_FT_FIXED_LEN;
+    sub_len = fte->datalen - VWIFI_FT_FIXED_LEN;
+    for_each_element(elem, sub, sub_len)
+    {
+        switch (elem->id) {
+        case 1: /* R1KH-ID */
+            if (r1kh || elem->datalen != ETH_ALEN)
+                return -EINVAL;
+            r1kh = elem;
+            break;
+        case 3: /* R0KH-ID */
+            if (r0kh || !elem->datalen || elem->datalen > VWIFI_R0KH_MAX_LEN)
+                return -EINVAL;
+            r0kh = elem;
+            break;
+        }
+    }
+    if (!r0kh || !r1kh || !for_each_element_completed(elem, sub, sub_len))
+        return -EINVAL;
+
+    /* R0-Key-Data = PMK-R0 || PMK-R0Name-Salt. */
+    pos = context;
+    *pos++ = sta->ssid_len;
+    memcpy(pos, sta->ssid, sta->ssid_len);
+    pos += sta->ssid_len;
+    memcpy(pos, mde->data, 2);
+    pos += 2;
+    *pos++ = r0kh->datalen;
+    memcpy(pos, r0kh->data, r0kh->datalen);
+    pos += r0kh->datalen;
+    memcpy(pos, addr, ETH_ALEN);
+    pos += ETH_ALEN;
+    err = vwifi_ft_kdf(psk->prf, psk->pmk, "FT-R0", context, pos - context, r0,
+                       sizeof(r0));
+    if (err)
+        goto done;
+
+    memcpy(context, "FT-R0N", 6);
+    memcpy(context + 6, r0 + SHA256_DIGEST_SIZE, WLAN_PMKID_LEN);
+    sha256(context, 6 + WLAN_PMKID_LEN, name);
+
+    /* PMKR1Name and PMK-R1 share the R1KH-ID || S1KH-ID suffix. */
+    memcpy(context, "FT-R1N", 6);
+    memcpy(context + 6, name, WLAN_PMKID_LEN);
+    pos = context + 6 + WLAN_PMKID_LEN;
+    memcpy(pos, r1kh->data, ETH_ALEN);
+    memcpy(pos + ETH_ALEN, addr, ETH_ALEN);
+    sha256(context, 6 + WLAN_PMKID_LEN + 2 * ETH_ALEN, name);
+    memcpy(psk->pmk_r1_name, name, WLAN_PMKID_LEN);
+    err =
+        vwifi_ft_kdf(psk->prf, r0, "FT-R1", pos, 2 * ETH_ALEN, r1, sizeof(r1));
+    if (err)
+        goto done;
+
+    memcpy(context, psk->snonce, 32);
+    memcpy(context + 32, psk->anonce, 32);
+    memcpy(context + 64, sta->bssid, ETH_ALEN);
+    memcpy(context + 64 + ETH_ALEN, addr, ETH_ALEN);
+    err = vwifi_ft_kdf(psk->prf, r1, "FT-PTK", context, 64 + 2 * ETH_ALEN,
+                       psk->ptk, sizeof(psk->ptk));
+done:
+    memzero_explicit(r0, sizeof(r0));
+    memzero_explicit(r1, sizeof(r1));
+    memzero_explicit(context, sizeof(context));
+    return err;
+}
+
+/* The RSNE in each EAPOL-Key frame includes PMKR1Name. Copy the sender's
+ * RSNE through RSN capabilities and preserve any management cipher.
+ */
+static int vwifi_ft_rsne(const struct element *rsn,
+                         const u8 *name,
+                         u8 *data,
+                         size_t max_len)
+{
+    unsigned int i, pos = 6, caps, tail, total;
+
+    if (!rsn)
+        return -EINVAL;
+    for (i = 0; i < 2; i++) {
+        if (pos + 2 > rsn->datalen)
+            return -EINVAL;
+        pos += 2 + 4 * get_unaligned_le16(rsn->data + pos);
+    }
+    caps = pos == rsn->datalen ? 0 : 2;
+    if (pos + caps > rsn->datalen)
+        return -EINVAL;
+    tail = rsn->datalen - pos - caps;
+    if (tail && ((tail != 2 && tail != 6) ||
+                 get_unaligned_le16(rsn->data + pos + caps)))
+        return -EINVAL;
+
+    total = 2 + pos + 2 + 2 + WLAN_PMKID_LEN + (tail == 6 ? 4 : 0);
+    if (total > max_len || total - 2 > U8_MAX)
+        return -EMSGSIZE;
+    data[0] = WLAN_EID_RSN;
+    data[1] = total - 2;
+    memcpy(data + 2, rsn->data, pos + caps);
+    if (!caps)
+        put_unaligned_le16(0, data + 2 + pos);
+    put_unaligned_le16(1, data + 4 + pos);
+    memcpy(data + 6 + pos, name, WLAN_PMKID_LEN);
+    if (tail == 6)
+        memcpy(data + total - 4, rsn->data + rsn->datalen - 4, 4);
+    return total;
+}
 
 static void vwifi_psk_sort(u8 *out, const u8 *a, const u8 *b, size_t len)
 {
@@ -2364,6 +2564,8 @@ static int vwifi_psk_derive(struct vwifi_vif *sta)
     size_t offset;
     int err;
 
+    if (psk->akm == WLAN_AKM_SUITE_FT_PSK)
+        return vwifi_ft_derive(sta);
     memcpy(input, label, sizeof(label));
     vwifi_psk_sort(input + sizeof(label), sta->bssid, sta->ndev->dev_addr,
                    ETH_ALEN);
@@ -2432,14 +2634,34 @@ static int vwifi_psk_mic(struct vwifi_psk *psk, struct vwifi_eapol_key *key)
     return err;
 }
 
+/* At most two full-sized elements (RSNE and FTIE) and a five-byte MDIE. */
+#define VWIFI_M2_MAX_LEN (2 * (2 + U8_MAX) + 5)
+
 static int vwifi_psk_m2(struct vwifi_vif *sta, u8 *data)
 {
-    const struct element *rsn =
-        cfg80211_find_elem(WLAN_EID_RSN, sta->assoc_ie, sta->assoc_ie_len);
-    size_t len = sizeof(*rsn) + rsn->datalen;
+    const struct vwifi_beacon *bcn = &sta->ap->beacon;
+    const struct element *rsn, *mde, *fte;
+    int len;
 
-    memcpy(data, rsn, len);
-    return len;
+    rsn = cfg80211_find_elem(WLAN_EID_RSN, sta->assoc_ie, sta->assoc_ie_len);
+    if (sta->psk->akm != WLAN_AKM_SUITE_FT_PSK) {
+        memcpy(data, rsn, 2 + rsn->datalen);
+        return 2 + rsn->datalen;
+    }
+
+    len = vwifi_ft_rsne(rsn, sta->psk->pmk_r1_name, data, VWIFI_M2_MAX_LEN);
+    if (len < 0)
+        return len;
+    mde = cfg80211_find_elem(WLAN_EID_MOBILITY_DOMAIN, sta->assoc_ie,
+                             sta->assoc_ie_len);
+    fte = cfg80211_find_elem(WLAN_EID_FAST_BSS_TRANSITION, bcn->assocresp_ies,
+                             bcn->assocresp_ies_len);
+    if (!mde || mde->datalen != 3 || !fte)
+        return -EINVAL;
+    memcpy(data + len, mde, 2 + mde->datalen);
+    len += 2 + mde->datalen;
+    memcpy(data + len, fte, 2 + fte->datalen);
+    return len + 2 + fte->datalen;
 }
 
 static void vwifi_psk_reply(struct vwifi_vif *sta,
@@ -2452,7 +2674,8 @@ static void vwifi_psk_reply(struct vwifi_vif *sta,
     struct ethhdr *eth;
     struct sk_buff *skb;
 
-    skb = alloc_skb(ETH_HLEN + sizeof(*key) + (m2 ? 257 : 0), GFP_ATOMIC);
+    skb = alloc_skb(ETH_HLEN + sizeof(*key) + (m2 ? VWIFI_M2_MAX_LEN : 0),
+                    GFP_ATOMIC);
     if (!skb)
         return;
     skb->dev = sta->ndev;
@@ -2471,6 +2694,8 @@ static void vwifi_psk_reply(struct vwifi_vif *sta,
     if (m2) {
         int len = vwifi_psk_m2(sta, key->data);
 
+        if (len < 0)
+            goto out;
         skb_put(skb, len);
         key->data_len = htons(len);
         memcpy(key->nonce, psk->snonce, sizeof(key->nonce));
@@ -2478,6 +2703,7 @@ static void vwifi_psk_reply(struct vwifi_vif *sta,
     key->length = htons(skb->len - ETH_HLEN - 4);
     if (!vwifi_psk_mic(psk, key))
         vwifi_send(sta, sta->ap, skb);
+out:
     consume_skb(skb);
 }
 
@@ -2486,12 +2712,22 @@ static bool vwifi_psk_check_rsn(struct vwifi_vif *sta,
                                 size_t len)
 {
     const struct vwifi_beacon *bcn = &sta->ap->beacon;
-    const struct element *rsn = cfg80211_find_elem(WLAN_EID_RSN, data, len);
-    const struct element *ap =
-        cfg80211_find_elem(WLAN_EID_RSN, bcn->ies, bcn->len);
+    const struct element *rsn, *mde, *fte;
+    u8 expected[2 + U8_MAX];
 
-    return rsn && ap && rsn->datalen == ap->datalen &&
-           !memcmp(rsn->data, ap->data, rsn->datalen);
+    rsn = cfg80211_find_elem(WLAN_EID_RSN, bcn->ies, bcn->len);
+    if (sta->psk->akm != WLAN_AKM_SUITE_FT_PSK)
+        return vwifi_psk_has_ie(rsn, data, len);
+
+    if (vwifi_ft_rsne(rsn, sta->psk->pmk_r1_name, expected, sizeof(expected)) <
+        0)
+        return false;
+    mde = cfg80211_find_elem(WLAN_EID_MOBILITY_DOMAIN, sta->assoc_ie,
+                             sta->assoc_ie_len);
+    fte = cfg80211_find_elem(WLAN_EID_FAST_BSS_TRANSITION, bcn->assocresp_ies,
+                             bcn->assocresp_ies_len);
+    return vwifi_psk_has_ie((const struct element *) expected, data, len) &&
+           vwifi_psk_has_ie(mde, data, len) && vwifi_psk_has_ie(fte, data, len);
 }
 
 static void vwifi_psk_rx(struct vwifi_vif *sta, struct sk_buff *skb)
@@ -2500,7 +2736,8 @@ static void vwifi_psk_rx(struct vwifi_vif *sta, struct sk_buff *skb)
     struct vwifi_eapol_key *key = (void *) (skb->data + ETH_HLEN);
     const struct ethhdr *eth = (const void *) skb->data;
     const struct element *gtk;
-    u16 info, ver = VWIFI_KEY_SHA1;
+    u16 info, ver = psk->akm == WLAN_AKM_SUITE_FT_PSK ? VWIFI_KEY_CMAC
+                                                      : VWIFI_KEY_SHA1;
     u16 m1 = ver | VWIFI_KEY_PAIRWISE | VWIFI_KEY_ACK;
     u16 group = ver | VWIFI_KEY_ACK | VWIFI_KEY_MIC | VWIFI_KEY_SECURE |
                 VWIFI_KEY_ENCRYPTED;
@@ -3314,6 +3551,9 @@ static int vwifi_roam(struct vwifi_vif *sta, const u8 *bssid, int delay_ms)
     struct cfg80211_bss *bss;
     struct vwifi_vif *ap;
 
+    /* Device AP SME cannot return hostapd's FT reassociation response. */
+    if (sta->psk && sta->psk->akm == WLAN_AKM_SUITE_FT_PSK)
+        return -EOPNOTSUPP;
     if (!(sta->wdev.wiphy->flags & WIPHY_FLAG_SUPPORTS_FW_ROAM))
         return -EOPNOTSUPP;
     if (sta->psk && sta->psk->bss)

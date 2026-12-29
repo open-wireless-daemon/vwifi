@@ -68,6 +68,7 @@ let
       ./namespaces.py
       ./adhoc.py
       ./psk.py
+      ./ft.py
       ./owe.py
       ./sae.py
       ./reassoc.py
