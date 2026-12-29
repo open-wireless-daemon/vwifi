@@ -111,11 +111,14 @@ struct vwifi_vif {
             struct work_struct ws_connect, ws_disconnect;
             struct work_struct ws_scan, ws_scan_timeout;
 
-            /* Local association state. */
+            /* Local association and pending firmware roam notification. */
             u8 *assoc_ie;
             size_t assoc_ie_len;
             bool control_port;
             bool sta_authorized, ap_authorized;
+            struct delayed_work roam_work;
+            bool roam_pending;
+            unsigned long roam_due;
 
             /* For quickly finding the AP */
             struct vwifi_vif *ap;
@@ -201,6 +204,9 @@ struct vwifi_vif {
 };
 
 static DEFINE_MUTEX(vwifi_control_lock);
+static bool fw_roam;
+module_param(fw_roam, bool, 0444);
+MODULE_PARM_DESC(fw_roam, "Advertise firmware roaming for local radios.");
 
 static int station = 2;
 module_param(station, int, 0444);
@@ -1097,8 +1103,24 @@ static void vwifi_new_sta(struct vwifi_vif *sta)
                      GFP_ATOMIC);
 }
 
+static void vwifi_roam_work(struct work_struct *work)
+{
+    struct vwifi_vif *sta =
+        container_of(to_delayed_work(work), struct vwifi_vif, roam_work);
+
+    spin_lock_bh(&vif_list_lock);
+    /* An older callback can race a disconnect followed by another roam. */
+    if (sta->roam_pending && time_after_eq(jiffies, sta->roam_due)) {
+        sta->roam_pending = false;
+        vwifi_new_sta(sta);
+    }
+    spin_unlock_bh(&vif_list_lock);
+}
+
 static void vwifi_unlink_sta(struct vwifi_vif *sta)
 {
+    sta->roam_pending = false;
+    cancel_delayed_work(&sta->roam_work);
     cfg80211_del_sta(vwifi_sta_device(sta->ap), sta->ndev->dev_addr,
                      GFP_ATOMIC);
     list_del_init(&sta->bss_list);
@@ -1226,6 +1248,42 @@ out:
     spin_unlock_bh(&vif_list_lock);
     kfree(ie);
     return err;
+}
+
+/* Negative delay suppresses the new AP notification for timeout tests. */
+static int vwifi_roam(struct vwifi_vif *sta, const u8 *bssid, int delay_ms)
+{
+    struct cfg80211_bss *bss;
+    struct vwifi_vif *ap;
+
+    if (!fw_roam)
+        return -EOPNOTSUPP;
+    if (!sta->ap)
+        return -ENOTCONN;
+    ap = vwifi_find_ap(sta->ssid, sta->ssid_len, bssid, NULL);
+    if (!ap || ap->privacy != sta->ap->privacy)
+        return -ENOENT;
+    if (ap == sta->ap)
+        return -EALREADY;
+
+    bss = vwifi_report_ap(sta, ap, true);
+    if (!bss)
+        return -ENOENT;
+
+    vwifi_unlink_sta(sta);
+    vwifi_link_sta(sta, ap);
+    vwifi_roamed(sta, bss);
+    vwifi_check_cqm(sta);
+    if (!delay_ms) {
+        vwifi_new_sta(sta);
+    } else if (delay_ms > 0) {
+        unsigned long delay = msecs_to_jiffies(delay_ms);
+
+        sta->roam_pending = true;
+        sta->roam_due = jiffies + delay;
+        schedule_delayed_work(&sta->roam_work, delay);
+    }
+    return 0;
 }
 
 /* callback called by the kernel when user decided to scan.
@@ -1515,6 +1573,7 @@ static int vwifi_interface_add(struct wiphy *wiphy)
     INIT_WORK(&vif->ws_disconnect, vwifi_disconnect_routine);
     INIT_WORK(&vif->ws_scan, vwifi_scan_routine);
     INIT_WORK(&vif->ws_scan_timeout, vwifi_scan_timeout_work);
+    INIT_DELAYED_WORK(&vif->roam_work, vwifi_roam_work);
     INIT_WORK(&vif->cqm_work, vwifi_cqm_work);
 
     err = register_netdev(ndev);
@@ -1837,6 +1896,7 @@ static void vwifi_delete_interface(struct vwifi_vif *vif)
     /* cfg80211 runs the normal stop_ap/disconnect path on unregister.
      * ndo_stop also drains pending scans before the request is released.
      */
+    cancel_delayed_work_sync(&vif->roam_work);
     unregister_netdev(vif->ndev);
     cancel_work_sync(&vif->ws_connect);
     cancel_work_sync(&vif->ws_disconnect);
@@ -2187,6 +2247,8 @@ static int vwifi_add_radio(const char *name, const u8 *addr)
     wiphy->max_scan_ie_len = IE_MAX_LEN;
     wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
     wiphy->flags |= WIPHY_FLAG_NETNS_OK | WIPHY_FLAG_HAVE_AP_SME;
+    if (fw_roam)
+        wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
     wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
     wiphy->cipher_suites = vwifi_cipher_suites;
     wiphy->n_cipher_suites = ARRAY_SIZE(vwifi_cipher_suites);
@@ -3188,7 +3250,8 @@ static int vwifi_control(int argc, char **argv)
 {
     struct vwifi_vif *vif, *peer = NULL;
     u8 mac[ETH_ALEN];
-    int value;
+    u16 reason;
+    int value = 0;
     int err = -EINVAL;
 
     if (argc < 2)
@@ -3214,7 +3277,23 @@ static int vwifi_control(int argc, char **argv)
     }
 
     spin_lock_bh(&vif_list_lock);
-    if (peer) {
+    if ((argc == 3 || argc == 4) && !strcmp(argv[0], "roam")) {
+        if (strlen(argv[2]) != 17 || !mac_pton(argv[2], mac))
+            goto out;
+        if (argc == 4 &&
+            (kstrtoint(argv[3], 10, &value) || value < -1 || value > 60000))
+            goto out;
+        err = vwifi_roam(vif, mac, value);
+    } else if (argc == 3 && !strcmp(argv[0], "disconnect")) {
+        if (kstrtou16(argv[2], 10, &reason) || !reason)
+            goto out;
+        if (!vif->ap) {
+            err = -ENOTCONN;
+            goto out;
+        }
+        vwifi_disconnect_sta(vif, reason, false);
+        err = 0;
+    } else if (peer) {
         if (kstrtoint(argv[3], 10, &value))
             goto out;
         err = vwifi_set_signal(vif, peer, value);
