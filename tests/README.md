@@ -74,9 +74,13 @@ the AP. Hostapd and OWD generate and process the Diffie-Hellman elements.
 
 The [SAE test](sae.py) requires hash-to-element and an anti-clogging
 token. OWD and hostapd handle external authentication using management
-frames. The station joins after both peers report success. The driver
-supports initial OWE and SAE connections. Reassociation requiring
-another userspace exchange is unsupported.
+frames. The station joins after both peers report success.
+
+The [reassociation tests](reassoc.py) use a BSS Transition Management
+Request to move OWD between two OWE or SAE APs on different channels.
+OWD initiates a new connection with the previous BSSID. The test checks
+the new AP's authorization, traffic and removal from the old AP without
+an intervening disconnect. Firmware roaming stays disabled.
 
 The [ad-hoc tests](adhoc.py) check that two OWD interfaces join the same
 HT20 IBSS, report one another as connected peers, and notice a departure.

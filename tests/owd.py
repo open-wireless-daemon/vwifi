@@ -17,8 +17,8 @@ def wait(command: str) -> None:
 
 def start_ap(index: int, channel: int, *, ssid: str = "vwifi-test",
              ieee80211w: int = 0, pairwise: str = "CCMP",
-             key_mgmt: str = "WPA-PSK", extra: str = "") -> None:
-    name = f"ap{index}"
+             key_mgmt: str = "WPA-PSK", extra: str = "", prefix: str = "ap") -> None:
+    name = f"{prefix}{index}"
     machine.succeed(f"""cat >/tmp/{name}.conf <<EOF
 interface=vw{index}
 driver=nl80211
@@ -40,6 +40,12 @@ EOF""")
     machine.succeed(f"ip -n {name} addr add 192.0.2.{index + 1}/24 dev vw{index}")
 
 
+def station_object_path() -> str:
+    phy = machine.succeed("cat /sys/class/net/vw1/phy80211/index").strip()
+    ifindex = machine.succeed("cat /sys/class/net/vw1/ifindex").strip()
+    return f"/net/connman/iwd/{phy}/{ifindex}"
+
+
 def connected(index: int, bssid: str, freq: int) -> None:
     # ConnectedBss comes from driver diagnostics. Also verify OWD's own
     # station object after each roam and reconnect.
@@ -57,9 +63,7 @@ machine.start()
 machine.wait_for_unit("multi-user.target")
 machine.succeed("if test -e /proc/sys/crypto/af_alg_restrict; then sysctl -w crypto.af_alg_restrict=0; fi")
 machine.succeed("modprobe cfg80211; insmod /etc/vwifi.ko station=8 fw_roam=1")
-phy = machine.succeed("iw dev vw1 info | awk '$1 == \"wiphy\" {print $2}'").strip()
-ifindex = machine.succeed("cat /sys/class/net/vw1/ifindex").strip()
-station_path = f"/net/connman/iwd/{phy}/{ifindex}"
+station_path = station_object_path()
 machine.succeed("iw reg set US")
 wait("iw reg get | grep 'country US:'")
 try:

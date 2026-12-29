@@ -69,6 +69,7 @@ let
       ./adhoc.py
       ./owe.py
       ./sae.py
+      ./reassoc.py
       ./p2p.py
       ./mgmt.py
       ./dpp.py

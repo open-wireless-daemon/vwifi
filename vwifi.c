@@ -213,6 +213,7 @@ struct vwifi_vif {
             struct delayed_work pending_work;
             unsigned long pending_due;
             bool pending_owe;
+            bool pending_reassoc;
             enum vwifi_sae_state sae_state;
             struct work_struct sae_work;
 
@@ -2234,8 +2235,9 @@ static struct vwifi_vif *vwifi_find_ap(struct vwifi_vif *sta,
     return result;
 }
 
-/* Both a new CONNECT with PREV_BSSID and a firmware decision are
- * reassociations. Supply a BSS reference so expiry cannot race the event.
+/* Reserve ROAM for firmware decisions. OWD treats this event as an
+ * unsolicited roam and does not process the response IEs needed by a
+ * pending CONNECT. Supply a BSS reference so expiry cannot race the event.
  */
 static void vwifi_roamed(struct vwifi_vif *sta, struct cfg80211_bss *bss)
 {
@@ -2264,6 +2266,7 @@ static void vwifi_end_pending(struct vwifi_vif *sta)
     list_del_init(&sta->pending_list);
     sta->pending_ap = NULL;
     sta->pending_owe = false;
+    sta->pending_reassoc = false;
     sta->sae_state = VWIFI_SAE_NONE;
     cfg80211_put_bss(sta->wdev.wiphy, sta->pending_bss);
     sta->pending_bss = NULL;
@@ -2280,6 +2283,17 @@ static void vwifi_cancel_pending(struct vwifi_vif *sta)
 
 static void vwifi_fail_connect(struct vwifi_vif *sta, int status)
 {
+    /* A failed CONNECT releases the previous BSS in cfg80211 but does
+     * not clear its connected flag. Drop the old link before reporting
+     * the failure so userspace can retry without PREV_BSSID.
+     */
+    if (sta->pending_reassoc) {
+        eth_zero_addr(sta->bssid);
+        netif_carrier_off(sta->ndev);
+        cfg80211_disconnected(sta->ndev, WLAN_REASON_DEAUTH_LEAVING, NULL, 0,
+                              true, GFP_ATOMIC);
+    }
+
     /* Forward an AP rejection verbatim. In particular, OWE may retry with
      * another group after an unsupported-group rejection.
      */
@@ -2322,18 +2336,12 @@ static void vwifi_associate(struct vwifi_vif *sta,
                             const u8 *resp_ie,
                             size_t resp_ie_len)
 {
-    if (sta->ap) {
-        vwifi_unlink_sta(sta);
-        vwifi_link_sta(sta, ap);
-        vwifi_roamed(sta, bss);
-    } else {
-        vwifi_link_sta(sta, ap);
-        netif_carrier_on(sta->ndev);
-        cfg80211_connect_bss(sta->ndev, ap->bssid, bss, sta->assoc_ie,
-                             sta->assoc_ie_len, resp_ie, resp_ie_len,
-                             WLAN_STATUS_SUCCESS, GFP_ATOMIC,
-                             NL80211_TIMEOUT_UNSPECIFIED);
-    }
+    vwifi_link_sta(sta, ap);
+    netif_carrier_on(sta->ndev);
+    cfg80211_connect_bss(sta->ndev, ap->bssid, bss, sta->assoc_ie,
+                         sta->assoc_ie_len, resp_ie, resp_ie_len,
+                         WLAN_STATUS_SUCCESS, GFP_ATOMIC,
+                         NL80211_TIMEOUT_UNSPECIFIED);
     vwifi_new_sta(sta);
     vwifi_check_cqm(sta);
 }
@@ -2518,11 +2526,8 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         err = -EBUSY;
         goto out;
     }
-    if ((owe && !sme->ie_len) || ((owe || sae) && sta->ap)) {
-        /* An asynchronous failure would also clear the current connection
-         * in cfg80211. Reject that reassociation before changing any state.
-         */
-        err = sta->ap ? -EOPNOTSUPP : -EINVAL;
+    if (owe && !sme->ie_len) {
+        err = -EINVAL;
         goto out;
     }
     if (sta->ap &&
@@ -2565,6 +2570,14 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         goto out;
     }
 
+    /* Once we accept the reassociation, leave the old AP without a
+     * disconnect event. The new AP owns any pending exchange, so the
+     * old AP can go away while userspace completes SAE or OWE.
+     */
+    if (sta->ap) {
+        sta->pending_reassoc = owe || sae;
+        vwifi_unlink_sta(sta);
+    }
     kfree(sta->assoc_ie);
     sta->assoc_ie = ie;
     sta->assoc_ie_len = sme->ie_len;
