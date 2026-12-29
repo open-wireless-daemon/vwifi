@@ -39,10 +39,41 @@ clear and rejects the `roam` command. The current OWD skips automatic RSSI
 threshold setup on FullMAC devices, so the test sets a threshold with `iw`.
 
 As root, write one command at a time to `/sys/kernel/debug/vwifi/control`.
-Use wiphy names from `iw dev` for the PHY arguments. Each radio has one
-interface, which can be moved to another namespace with `iw phy`. The control
-file and simulated airspace are shared across namespaces. Give parallel
-tests unique radio names, MAC addresses and SSIDs.
+Use the wiphy name for each PHY argument. To find the current interface name,
+match the wiphy index from `iw phy PHY info` with the corresponding `phy#N`
+entry in `iw dev`. Interfaces start as `vwN`, but cfg80211 can rename them
+to `wlanN` on a move if the original name is taken.
+
+### Network namespaces
+
+The control file is global. Each write uses the writer's network namespace.
+An `add` creates the wiphy and interface there. Each namespace has its own
+simulated airspace, including the initial namespace, which owns the module's
+`station=N` radios. Wiphy names must be globally unique. Different groups can
+reuse the same SSIDs and MAC addresses. The legacy `vwifi-tool` denylist
+only applies to radios created in the initial namespace.
+
+Create all radios for one test in the same namespace, then move individual
+wiphys as needed. A radio keeps its original group after a move. Issue
+controls from that group's namespace, including for moved radios. Other
+groups get `ENODEV` when naming them. Use `nsenter --net` to keep the
+debugfs mount visible while switching network namespaces.
+
+```sh
+ip netns add suite
+ip netns add suite-ap
+nsenter --net=/run/netns/suite sh -c 'echo add suite0 02:00:00:00:00:01 > /sys/kernel/debug/vwifi/control'
+nsenter --net=/run/netns/suite sh -c 'echo add suite1 02:00:00:00:00:02 > /sys/kernel/debug/vwifi/control'
+ip netns exec suite iw phy suite0 set netns name suite-ap
+nsenter --net=/run/netns/suite sh -c 'echo signal suite1 suite0 -45 > /sys/kernel/debug/vwifi/control'
+```
+
+When the creating namespace goes away, vwifi removes its radios wherever
+they reside, along with their rules and queued frames. If only the destination
+namespace goes away, cfg80211 returns visiting radios to the initial namespace.
+The [namespace tests](namespaces.py) exercise both cases.
+
+### Commands
 
 | Command | Effect |
 | --- | --- |
@@ -65,5 +96,5 @@ echo 'disconnect vw_phy1 3' > "$ctl"
 The roam event goes to the station immediately. The delay controls when
 hostapd learns about the new station and starts its handshake. Omit the delay
 or use `0` for immediate notification, or use `-1` to suppress it entirely.
-Frame delay uses a separate queue of up to 128 frames across all radios.
+Frame delay uses a separate queue of up to 128 frames per group.
 Disconnecting a station discards its queued frames and preserves its rules.

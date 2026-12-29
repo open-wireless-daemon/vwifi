@@ -1,0 +1,86 @@
+# Different channels expose scan leakage even though both groups use
+# the same SSID, BSSID and station MAC address.
+groups = [("red", 1, 2412, "192.0.2"), ("blue", 6, 2437, "198.51.100")]
+group_bssid = "02:00:00:00:01:01"
+group_sta = "02:00:00:00:01:02"
+
+
+def ns_command(ns: str, command: str) -> str:
+    # Enter only the network namespace so debugfs stays mounted.
+    return f"nsenter --net=/run/netns/{ns} bash -c 'echo {command} > {ctl}'"
+
+
+def name_interface(ns: str, name: str) -> None:
+    # The kernel can rename a netdevice when it changes namespaces.
+    dev = machine.succeed(f"ip netns exec {ns} iw dev | awk '/Interface/ {{print $2}}'")
+    machine.succeed(f"ip -n {ns} link set dev {dev.strip()} name {name}")
+
+
+machine.succeed("insmod /etc/vwifi.ko station=0 fw_roam=1")
+with subtest("Create identical radios in two independent namespaces"):
+    for ns, channel, freq, subnet in groups:
+        machine.succeed(f"ip netns add {ns}", f"ip netns add {ns}-ap")
+        machine.succeed(ns_command(ns, f"add {ns}-ap {group_bssid}"))
+        machine.succeed(f"ip netns exec {ns} iw phy {ns}-ap set netns name {ns}-ap")
+        machine.succeed(ns_command(ns, f"add {ns}-sta {group_sta}"))
+        name_interface(ns, "client")
+        name_interface(f"{ns}-ap", "ap")
+        machine.succeed(f"ip -n {ns} link set client up",
+                        f"ip -n {ns} addr add {subnet}.2/24 dev client")
+        machine.succeed(f"""cat >/tmp/{ns}.conf <<EOF
+interface=ap
+driver=nl80211
+hw_mode=g
+channel={channel}
+ssid=shared
+EOF""")
+        machine.succeed(f"systemd-run --unit={ns}-ap ip netns exec {ns}-ap "
+                        f"/run/current-system/sw/bin/hostapd /tmp/{ns}.conf")
+        wait(f"journalctl -u {ns}-ap | grep AP-ENABLED")
+        machine.succeed(f"ip -n {ns}-ap addr add {subnet}.1/24 dev ap")
+        machine.succeed(ns_command(ns, f"signal {ns}-sta {ns}-ap -42"))
+    assert not machine.succeed("iw dev").strip()
+
+with subtest("Scan and associate only within the creating namespace"):
+    for ns, channel, freq, subnet in groups:
+        iw = f"ip netns exec {ns} iw dev client"
+        scan = machine.succeed(f"{iw} scan")
+        assert scan.count(f"BSS {group_bssid}") == 1 and f"freq: {freq}" in scan
+        machine.succeed(f"{iw} connect shared {group_bssid}")
+        wait(f"{iw} link | grep 'freq: {freq}'")
+        wait(f"ip netns exec {ns}-ap iw dev ap station get {group_sta}")
+
+with subtest("Reject controls from outside the creator group with ENODEV"):
+    for cmd in ["signal red-sta blue-ap -99", "filter blue-ap blue-sta 0 -1",
+                f"roam blue-sta {group_bssid}", "disconnect blue-sta 3", "del blue-ap"]:
+        assert "No such device" in machine.fail(ns_command("red", cmd) + " 2>&1")
+    machine.succeed("ip netns exec blue iw dev client link | grep -- '-42 dBm'")
+    machine.succeed("ip netns exec blue ping -c 2 -W 2 198.51.100.1 & other=$!; "
+                    "ip netns exec red ping -c 2 -W 2 192.0.2.1 && wait $other")
+
+with subtest("A radio survives the loss of a temporary namespace"):
+    machine.succeed("ip netns add temporary",
+                    ns_command("red", "add moved 02:00:00:00:01:03"),
+                    "ip netns exec red iw phy moved set netns name temporary",
+                    "ip netns del temporary")
+    wait("iw phy moved info")
+    assert "No such device" in machine.fail(f"bash -c 'echo del moved > {ctl}' 2>&1")
+    machine.succeed(ns_command("red", "del moved"))
+
+with subtest("Remove a group during a scan with delayed traffic queued"):
+    machine.succeed(ns_command("red", "filter red-sta red-ap 0x0800 30000"))
+    machine.fail("ip netns exec red ping -c 1 -W 1 192.0.2.1")
+    machine.succeed("ip netns exec red iw dev client scan trigger; ip netns del red")
+    # Namespace cleanup is asynchronous. Reusing both globally unique
+    # names proves that even the radio moved to red-ap was unregistered.
+    for phy, mac in [("red-sta", group_sta), ("red-ap", group_bssid)]:
+        wait(f"echo 'add {phy} {mac}' > {ctl}")
+        control(f"del {phy}")
+    assert not machine.succeed("ip netns exec red-ap iw dev").strip()
+    assert not machine.succeed("iw dev").strip()
+    machine.succeed("ip netns exec blue ping -c 1 -W 2 198.51.100.1")
+    machine.succeed("if systemctl is-active --quiet red-ap; then systemctl stop red-ap; fi",
+                    "systemctl stop blue-ap", ns_command("blue", "del blue-ap"),
+                    ns_command("blue", "del blue-sta"), "ip netns del blue",
+                    "ip netns del blue-ap", "ip netns del red-ap", "rmmod vwifi")
+    machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")

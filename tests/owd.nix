@@ -54,7 +54,10 @@ let
       };
       system.stateVersion = "26.05";
     };
-    testScript = builtins.readFile ./owd.py;
+    testScript = lib.concatMapStringsSep "\n" builtins.readFile [
+      ./owd.py
+      ./namespaces.py
+    ];
   };
 in {
   inherit module owd;
