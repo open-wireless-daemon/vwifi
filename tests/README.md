@@ -88,9 +88,16 @@ when full. Hostapd manages expiry. The driver stores no PMK.
 
 The [reassociation tests](reassoc.py) use a BSS Transition Management
 Request to move OWD between two OWE or SAE APs on different channels.
-OWD initiates a new connection with the previous BSSID. The test checks
-the new AP's authorization, traffic and removal from the old AP without
-an intervening disconnect. Firmware roaming stays disabled.
+OWD initiates a new connection with the previous BSSID. The second OWE
+AP rejects group 20, so OWD must retry with group 19 after the old link
+is released. The SAE case runs external authentication again. Both tests
+check that OWD moves from roaming to connected, the old AP removes the
+station and the new AP authorizes it and passes traffic.
+
+For compatibility with OWD, vwifi reports an explicit reassociation
+through `NL80211_CMD_CONNECT` so OWD processes the response elements.
+It reserves `NL80211_CMD_ROAM` for firmware-initiated moves. Firmware
+roaming stays disabled in these tests.
 
 The [ad-hoc tests](adhoc.py) check that two OWD interfaces join the same
 HT20 IBSS, report one another as connected peers, and notice a departure.
