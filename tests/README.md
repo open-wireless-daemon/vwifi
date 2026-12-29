@@ -67,6 +67,13 @@ The [AP test](ap.py) runs OWD as the WPA2 access point. It checks that
 wpa_supplicant completes the handshake, OWD authorizes the station and
 the station can ping the AP from another network namespace.
 
+The [interface tests](interfaces.py) replace the primary interface while
+a P2P group stays up. They also run OWD without an interface filter so
+it deletes the initial netdev and creates its own `wlanN`, where `N` is
+the wiphy index. Restarting OWD after starting an AP should leave a
+working station on the same radio. Other tests use `-i` to retain the
+existing interface names.
+
 The [DHCP test](dhcp.py) uses dnsmasq to broadcast an offer from a UDP
 socket. OWD checks the checksum on its packet socket, installs the lease
 and can then ping the AP in a separate network namespace.

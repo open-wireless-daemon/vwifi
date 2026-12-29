@@ -57,6 +57,10 @@ let
           StateDirectory = "iwd";
         };
       };
+      systemd.services.owd-managed.serviceConfig = {
+        ExecStart = "${owd}/libexec/iwd -d";
+        StateDirectory = "iwd";
+      };
       systemd.services.owd-adhoc.serviceConfig = {
         ExecStart = "${owd}/libexec/iwd -d -i vw0,vw1";
         StateDirectory = "iwd";
@@ -72,6 +76,7 @@ let
       ./owe.py
       ./sae.py
       ./reassoc.py
+      ./interfaces.py
       ./p2p.py
       ./mgmt.py
       ./dpp.py
@@ -81,7 +86,7 @@ let
       ./dhcp.py
     ] + ''
       # systemctl stop can succeed even when the daemon crashes on exit.
-      machine.fail("journalctl -b -u owd -u owd-adhoc | grep -E 'Aborting .signal|Failed with result'")
+      machine.fail("journalctl -b -u owd -u owd-adhoc -u owd-managed | grep -E 'Aborting .signal|Failed with result'")
     '';
   };
 in {
