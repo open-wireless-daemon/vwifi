@@ -19,7 +19,6 @@ def start_ap(index: int, channel: int, *, ssid: str = "vwifi-test",
              ieee80211w: int = 0, pairwise: str = "CCMP",
              key_mgmt: str = "WPA-PSK", extra: str = "") -> None:
     name = f"ap{index}"
-    machine.succeed(f"ip netns add {name}; iw phy vw_phy{index} set netns name {name}")
     machine.succeed(f"""cat >/tmp/{name}.conf <<EOF
 interface=vw{index}
 driver=nl80211
@@ -67,6 +66,10 @@ try:
     with subtest("Set the station address and rank two BSSes"):
         machine.succeed(f"ip link set vw1 address {sta_mac}")
         machine.succeed("grep 00:76:77:31:00:00 /sys/class/ieee80211/vw_phy1/macaddress")
+        # OWD creates a P2P device on every visible radio, even with -i vw1.
+        # Move all AP radios before starting the station daemon.
+        for i in (0, 2, 3, 4, 5, 6, 7):
+            machine.succeed(f"ip netns add ap{i}", f"iw phy vw_phy{i} set netns name ap{i}")
         start_ap(0, 6, extra="ieee80211n=1")
         start_ap(2, 36, extra="""ieee80211n=1
 ht_capab=[HT40+]
@@ -194,7 +197,7 @@ vht_oper_centr_freq_seg0_idx=42""")
         machine.succeed("iwctl station vw1 disconnect", "systemctl stop ap7")
 
     with subtest("Remove and recreate a radio with a scan in progress"):
-        machine.succeed("systemctl stop owd ap0; rmmod vwifi")
+        machine.succeed("systemctl stop owd ap0", "rmmod vwifi")
         machine.succeed("insmod /etc/vwifi.ko station=0")
         control("add test-radio 02:00:00:00:00:21")
         machine.fail(f"echo 'add test-radio 02:00:00:00:00:22' > {ctl}")
