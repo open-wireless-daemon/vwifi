@@ -153,11 +153,23 @@ struct vwifi_pmkid {
     u8 id[WLAN_PMKID_LEN];
 };
 
+#define VWIFI_R0KH_MAX_LEN 48
+
+/* The initial BSS establishes these values for the mobility domain.
+ * Only the PMK-R1 and PTK change on an over-the-air transition.
+ */
+struct vwifi_ft_domain {
+    u8 pmk_r0[WLAN_PMK_LEN], pmk_r0_name[WLAN_PMKID_LEN];
+    u8 mdid[2], r0kh_len, r0kh[VWIFI_R0KH_MAX_LEN];
+};
+
 /* The PMK and synchronous transforms belong to one connection. A roam
  * starts a fresh exchange, without carrying keys over to the next AP.
  */
 struct vwifi_psk {
     struct crypto_shash *prf, *mic;
+    struct vwifi_ft_domain domain;
+    u8 r1kh[ETH_ALEN];
     u8 pmk[WLAN_PMK_LEN];
     u32 akm;
     struct cfg80211_bss *bss;
@@ -2352,7 +2364,6 @@ enum vwifi_key_info {
     VWIFI_KEY_ENCRYPTED = BIT(12),
 };
 
-#define VWIFI_R0KH_MAX_LEN 48
 #define VWIFI_FT_FIXED_LEN (2 + 16 + 2 * 32) /* MIC control, MIC and nonces */
 #define VWIFI_FT_CONTEXT_LEN \
     (1 + IEEE80211_MAX_SSID_LEN + 2 + 1 + VWIFI_R0KH_MAX_LEN + ETH_ALEN)
@@ -2409,6 +2420,39 @@ static bool vwifi_psk_has_ie(const struct element *elem,
            !memcmp(match->data, elem->data, elem->datalen);
 }
 
+static int vwifi_ft_derive_ptk(struct vwifi_psk *psk,
+                               const u8 *addr,
+                               const u8 *bssid)
+{
+    u8 context[64 + 2 * ETH_ALEN], *pos;
+    u8 r1[SHA256_DIGEST_SIZE], name[SHA256_DIGEST_SIZE];
+    int err;
+
+    /* PMKR1Name and PMK-R1 share the R1KH-ID || S1KH-ID suffix. */
+    memcpy(context, "FT-R1N", 6);
+    memcpy(context + 6, psk->domain.pmk_r0_name, WLAN_PMKID_LEN);
+    pos = context + 6 + WLAN_PMKID_LEN;
+    memcpy(pos, psk->r1kh, ETH_ALEN);
+    memcpy(pos + ETH_ALEN, addr, ETH_ALEN);
+    sha256(context, 6 + WLAN_PMKID_LEN + 2 * ETH_ALEN, name);
+    memcpy(psk->pmk_r1_name, name, WLAN_PMKID_LEN);
+    err = vwifi_ft_kdf(psk->prf, psk->domain.pmk_r0, "FT-R1", pos, 2 * ETH_ALEN,
+                       r1, sizeof(r1));
+    if (err)
+        goto done;
+
+    memcpy(context, psk->snonce, 32);
+    memcpy(context + 32, psk->anonce, 32);
+    memcpy(context + 64, bssid, ETH_ALEN);
+    memcpy(context + 64 + ETH_ALEN, addr, ETH_ALEN);
+    err = vwifi_ft_kdf(psk->prf, r1, "FT-PTK", context, 64 + 2 * ETH_ALEN,
+                       psk->ptk, sizeof(psk->ptk));
+done:
+    memzero_explicit(r1, sizeof(r1));
+    memzero_explicit(context, sizeof(context));
+    return err;
+}
+
 /* An initial mobility domain association carries the key holder IDs in
  * the AP's FTIE. The fixed fields (MIC control, MIC and two nonces) are
  * zero. Never infer either identifier from the BSSID.
@@ -2421,7 +2465,7 @@ static int vwifi_ft_derive(struct vwifi_vif *sta)
     const u8 *addr = sta->ndev->dev_addr, *sub;
     size_t sub_len;
     u8 context[VWIFI_FT_CONTEXT_LEN], *pos;
-    u8 r0[SHA256_DIGEST_SIZE + WLAN_PMKID_LEN], r1[SHA256_DIGEST_SIZE];
+    u8 r0[SHA256_DIGEST_SIZE + WLAN_PMKID_LEN];
     u8 name[SHA256_DIGEST_SIZE];
     int err;
 
@@ -2477,28 +2521,15 @@ static int vwifi_ft_derive(struct vwifi_vif *sta)
     memcpy(context + 6, r0 + SHA256_DIGEST_SIZE, WLAN_PMKID_LEN);
     sha256(context, 6 + WLAN_PMKID_LEN, name);
 
-    /* PMKR1Name and PMK-R1 share the R1KH-ID || S1KH-ID suffix. */
-    memcpy(context, "FT-R1N", 6);
-    memcpy(context + 6, name, WLAN_PMKID_LEN);
-    pos = context + 6 + WLAN_PMKID_LEN;
-    memcpy(pos, r1kh->data, ETH_ALEN);
-    memcpy(pos + ETH_ALEN, addr, ETH_ALEN);
-    sha256(context, 6 + WLAN_PMKID_LEN + 2 * ETH_ALEN, name);
-    memcpy(psk->pmk_r1_name, name, WLAN_PMKID_LEN);
-    err =
-        vwifi_ft_kdf(psk->prf, r0, "FT-R1", pos, 2 * ETH_ALEN, r1, sizeof(r1));
-    if (err)
-        goto done;
-
-    memcpy(context, psk->snonce, 32);
-    memcpy(context + 32, psk->anonce, 32);
-    memcpy(context + 64, sta->bssid, ETH_ALEN);
-    memcpy(context + 64 + ETH_ALEN, addr, ETH_ALEN);
-    err = vwifi_ft_kdf(psk->prf, r1, "FT-PTK", context, 64 + 2 * ETH_ALEN,
-                       psk->ptk, sizeof(psk->ptk));
+    memcpy(psk->domain.pmk_r0, r0, WLAN_PMK_LEN);
+    memcpy(psk->domain.pmk_r0_name, name, WLAN_PMKID_LEN);
+    memcpy(psk->domain.mdid, mde->data, 2);
+    psk->domain.r0kh_len = r0kh->datalen;
+    memcpy(psk->domain.r0kh, r0kh->data, r0kh->datalen);
+    memcpy(psk->r1kh, r1kh->data, ETH_ALEN);
+    err = vwifi_ft_derive_ptk(psk, addr, sta->bssid);
 done:
     memzero_explicit(r0, sizeof(r0));
-    memzero_explicit(r1, sizeof(r1));
     memzero_explicit(context, sizeof(context));
     return err;
 }
