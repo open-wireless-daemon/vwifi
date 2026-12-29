@@ -2,7 +2,10 @@ machine.succeed("insmod /etc/vwifi.ko station=2", "ip netns add peer",
                 "iw phy vw_phy0 set netns name peer")
 try:
     with subtest("Enable a P2P device on each radio"):
-        machine.succeed("systemd-run --unit=p2p-wpas ip netns exec peer "
+        # The P2P client can enter IP configuration as soon as it rejoins.
+        machine.succeed("mkdir -p /etc/iwd",
+                        "printf '[General]\\nEnableNetworkConfiguration=true\\n' >/etc/iwd/main.conf",
+                        "systemd-run --unit=p2p-wpas ip netns exec peer "
                         "/run/current-system/sw/bin/wpa_supplicant "
                         "-Dnl80211 -i vw0 -c /etc/p2p.conf -dd",
                         "systemctl start owd")
@@ -77,7 +80,8 @@ PY""").strip()
                         "ip link set group0 up", "iw dev group0 roc start 2462 5000")
         control("del vw_phy1")
         machine.fail("ip link show group0", "ip link show vw1")
-        machine.succeed("systemctl stop owd", "ip netns del peer", "rmmod vwifi")
+        machine.succeed("systemctl stop owd", "rm /etc/iwd/main.conf",
+                        "ip netns del peer", "rmmod vwifi")
         machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
 except Exception:
     print(machine.execute("journalctl -b -u owd -u p2p-wpas --no-pager; "
