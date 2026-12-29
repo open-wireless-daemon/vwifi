@@ -137,8 +137,9 @@ kernels that restrict it by default.
 Use a disposable guest with debugfs mounted at `/sys/kernel/debug`. For
 non-virtio tests, load vwifi with `station=0` to create all radios on demand,
 or use the initial `vw_phy0`, `vw_phy1`, … radios. Set `fw_roam=1` at module
-load to advertise firmware roaming. By default the driver leaves the flag
-clear and rejects the `roam` command. The current OWD skips automatic RSSI
+load to advertise firmware roaming on those initial radios. Radios created
+with `add` always start with optional features disabled unless the command
+enables them. The current OWD skips automatic RSSI
 threshold setup on FullMAC devices, so the test sets a threshold with `iw`.
 
 As root, write one command at a time to `/sys/kernel/debug/vwifi/control`.
@@ -189,17 +190,19 @@ and check that every wiphy name becomes available again.
 
 | Command | Effect |
 | --- | --- |
-| `add PHY MAC [iftype_disable=LIST] [cipher_disable=LIST]` | Create a radio with a unique name and permanent unicast MAC. |
+| `add PHY MAC [iftype_disable=LIST] [cipher_disable=LIST] [features=LIST]` | Create a radio with a unique name and permanent unicast MAC. |
 | `del PHY` | Remove the radio and its signal and frame rules. |
 | `signal STA_PHY AP_PHY DBM` | Set the signal for scans, station statistics and RSSI threshold events. Range is −127 through −1 dBm, default −50. |
 | `filter SRC_PHY DST_PHY ETHERTYPE DELAY_MS` | Set one directional rule per radio hop. Use `0x888e` for EAPOL or `0` for all frames. Exact matches take precedence. Use `-1` to drop, `1`–`60000` to delay, or `0` to clear. |
 | `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX]` | Drop matching management frames, including local connection exchanges. |
-| `roam STA_PHY TARGET_BSSID [DELAY_MS]` | Move a connected station to another active AP with the same SSID and privacy setting. Requires `fw_roam=1`. |
+| `roam STA_PHY TARGET_BSSID [DELAY_MS]` | Move a connected station to another active AP with the same SSID and privacy setting. Requires firmware roaming on the station radio. |
 | `disconnect STA_PHY REASON` | Simulate an AP disconnect with the given IEEE 802.11 reason code. |
 
-The optional `add` arguments take comma-separated names from OWD's
-`hw.conf`. They only remove capabilities from the new radio.
+The optional `add` arguments take comma-separated names. Unknown names
+or repeated options cause the command to fail.
 
+- `features=fw_roam` advertises firmware roaming and enables `roam` on
+  this radio. Other radios in the same group keep their own settings.
 - `iftype_disable` accepts `station`, `ap`, `adhoc`, `p2p_device`, `p2p_client`, `p2p_go`
   and `mesh_point`. Disabling an unsupported mode has no effect. The
   initial interface uses the first remaining mode in the order station,

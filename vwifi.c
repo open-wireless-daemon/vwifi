@@ -295,7 +295,7 @@ struct vwifi_vif {
 static DEFINE_MUTEX(vwifi_control_lock);
 static bool fw_roam;
 module_param(fw_roam, bool, 0444);
-MODULE_PARM_DESC(fw_roam, "Advertise firmware roaming for local radios.");
+MODULE_PARM_DESC(fw_roam, "Advertise firmware roaming on the initial radios.");
 
 static int station = 2;
 module_param(station, int, 0444);
@@ -2879,7 +2879,7 @@ static int vwifi_roam(struct vwifi_vif *sta, const u8 *bssid, int delay_ms)
     struct cfg80211_bss *bss;
     struct vwifi_vif *ap;
 
-    if (!fw_roam)
+    if (!(sta->wdev.wiphy->flags & WIPHY_FLAG_SUPPORTS_FW_ROAM))
         return -EOPNOTSUPP;
     if (!sta->ap)
         return -ENOTCONN;
@@ -4435,7 +4435,7 @@ static int vwifi_del_radio(struct vwifi_group *group, const char *name)
 static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
 {
     struct vwifi_bands *bands = wiphy_priv(wiphy);
-    char *iftypes = NULL, *ciphers = NULL, *name;
+    char *iftypes = NULL, *ciphers = NULL, *features = NULL, *name;
     unsigned long disabled = 0;
     unsigned int i;
 
@@ -4449,6 +4449,15 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
             iftypes = list;
         else if (!ciphers && !strcmp(key, "cipher_disable"))
             ciphers = list;
+        else if (!features && !strcmp(key, "features"))
+            features = list;
+        else
+            return -EINVAL;
+    }
+
+    while ((name = strsep(&features, ","))) {
+        if (!strcmp(name, "fw_roam"))
+            wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
         else
             return -EINVAL;
     }
@@ -4586,7 +4595,8 @@ static int vwifi_add_radio(struct net *net,
     wiphy->flags |= WIPHY_FLAG_AP_PROBE_RESP_OFFLOAD;
     wiphy->probe_resp_offload = NL80211_PROBE_RESP_OFFLOAD_SUPPORT_WPS |
                                 NL80211_PROBE_RESP_OFFLOAD_SUPPORT_WPS2;
-    if (fw_roam)
+    /* Only the station=N radios have no control command. */
+    if (!argv && fw_roam)
         wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
     wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
     /* cfg80211 allows pairwise slots 0 and 1 and routes SET_TX through

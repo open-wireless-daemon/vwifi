@@ -22,7 +22,9 @@ with subtest("Restrict modes and ciphers on individual radios"):
     add = "add limited 02:00:00:00:02:01"
     for invalid in ("iftype_disable=unknown", "iftype_disable=ap,station,adhoc",
                     "cipher_disable=", "cipher_disable=ccmp,",
-                    "cipher_disable=bad", "cipher_disable=tkip cipher_disable=ccmp"):
+                    "cipher_disable=bad", "cipher_disable=tkip cipher_disable=ccmp",
+                    "features=", "features=unknown", "features=fw_roam,",
+                    "features=fw_roam features=fw_roam"):
         error = machine.fail(ns_command("caps", f"{add} {invalid}") + " 2>&1")
         assert "Invalid argument" in error, error
 
@@ -36,12 +38,18 @@ with subtest("Restrict modes and ciphers on individual radios"):
     assert "TKIP (00-0f-ac:2)" in limited
     assert "BEACON_PROTECTION" not in limited
     assert "AP_PMKSA_CACHING" not in limited
+    assert "Device supports roaming" not in limited
 
-    machine.succeed(ns_command("caps", "add full 02:00:00:00:02:02"))
+    machine.succeed(ns_command("caps", "add full 02:00:00:00:02:02 features=fw_roam"))
     full = machine.succeed("ip netns exec caps iw phy full info")
     assert any(line.strip() == "* AP" for line in full.splitlines())
     assert "BEACON_PROTECTION" in full
     assert "AP_PMKSA_CACHING" in full
+    assert "Device supports roaming" in full
+    for radio, expected in (("limited", "Operation not supported"),
+                            ("full", "Transport endpoint is not connected")):
+        error = machine.fail(ns_command("caps", f"roam {radio} {group_bssid}") + " 2>&1")
+        assert expected in error, error
     for suite in (4, 6, 8, 9, 10, 11, 12, 13):
         selector = f"(00-0f-ac:{suite})"
         assert selector in full and selector not in limited, selector
