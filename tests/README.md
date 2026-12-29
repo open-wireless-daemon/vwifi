@@ -29,8 +29,9 @@ after a firmware roam. It also covers a stalled handshake, an AP kick,
 AP shutdown, radio removal during a scan and hidden SSID discovery.
 
 The [scan tests](scans.py) check that a requested scan finds a saved
-hidden network alongside a visible one. They then start an AP through
-OWD and scan for a neighbor while the AP continues to run.
+hidden network alongside a visible one. OWD enrolls with the visible
+network using a WPS PIN, then starts its own AP and scans for neighbors
+while the AP continues to run.
 
 A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
