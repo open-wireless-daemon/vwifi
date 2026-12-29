@@ -15,7 +15,7 @@ with subtest("Offload the WPA2-PSK handshake to the station radio"):
         control("filter vw_phy2 vw_phy1 0 -1")
         machine.succeed("systemd-run --unit=psk-events iw event", "systemctl start owd")
         wait("iwctl station vw1 show")
-        machine.succeed("iwctl station vw1 scan")
+        wait("iwctl station vw1 scan")
         wait("iwctl station vw1 get-networks | grep vwifi-offload")
         machine.succeed("timeout 20 iwctl --passphrase test-passphrase station vw1 connect vwifi-offload",
                         "ip addr add 192.0.2.10/24 dev vw1")
