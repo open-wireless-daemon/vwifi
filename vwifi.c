@@ -106,6 +106,8 @@ struct vwifi_vif {
             /* Local association state. */
             u8 *assoc_ie;
             size_t assoc_ie_len;
+            bool control_port;
+            bool sta_authorized, ap_authorized;
 
             /* For quickly finding the AP */
             struct vwifi_vif *ap;
@@ -113,6 +115,7 @@ struct vwifi_vif {
         /* Structure for AP mode */
         struct {
             bool ap_enabled;
+            bool ap_control_port;
             bool privacy;
             bool hidden_ssid;
             size_t beacon_head_ie_len;
@@ -758,10 +761,17 @@ static bool vwifi_send(struct vwifi_vif *src,
                        struct vwifi_vif *dst,
                        struct sk_buff *skb)
 {
+    const struct ethhdr *eth = (const struct ethhdr *) skb->data;
+    struct vwifi_vif *sta =
+        src->wdev.iftype == NL80211_IFTYPE_STATION ? src : dst;
     struct sk_buff *copy;
 
     if (!netif_running(dst->ndev) ||
         denylist_check(dst->ndev->name, src->ndev->name))
+        return false;
+    if (sta->wdev.iftype == NL80211_IFTYPE_STATION &&
+        eth->h_proto != htons(ETH_P_PAE) &&
+        (!sta->sta_authorized || !sta->ap_authorized))
         return false;
 
     copy = skb_copy(skb, GFP_ATOMIC);
@@ -957,6 +967,8 @@ static void vwifi_link_sta(struct vwifi_vif *sta, struct vwifi_vif *ap)
     ether_addr_copy(sta->bssid, ap->bssid);
     sta->sme_state = SME_CONNECTED;
     sta->conn_time = sta->active_time = jiffies;
+    sta->sta_authorized = !sta->control_port;
+    sta->ap_authorized = !ap->ap_control_port;
 }
 
 static struct vwifi_vif *vwifi_find_ap(const u8 *ssid,
@@ -1036,6 +1048,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     sta->assoc_ie = ie;
     sta->assoc_ie_len = sme->ie_len;
     ie = NULL;
+    sta->control_port = sme->crypto.control_port;
     sta->ssid_len = sme->ssid_len;
     memcpy(sta->ssid, sme->ssid, sme->ssid_len);
     if (sta->ap) {
@@ -1176,6 +1189,7 @@ static int vwifi_get_station(struct wiphy *wiphy,
 {
     struct vwifi_vif *vif = vwifi_sta_vif(dev);
     struct vwifi_vif *sta;
+    bool authorized;
 
     spin_lock_bh(&vif_list_lock);
     sta = vwifi_lookup_sta(vif, mac);
@@ -1194,8 +1208,13 @@ static int vwifi_get_station(struct wiphy *wiphy,
                     BIT_ULL(NL80211_STA_INFO_RX_BITRATE) |
                     BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
 
-    sinfo->filled |= BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME);
+    sinfo->filled |= BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
+                     BIT_ULL(NL80211_STA_INFO_STA_FLAGS);
     sinfo->connected_time = jiffies_to_msecs(jiffies - sta->conn_time) / 1000;
+    authorized = sta == vif ? sta->sta_authorized : sta->ap_authorized;
+    sinfo->sta_flags.mask = BIT(NL80211_STA_FLAG_AUTHORIZED);
+    if (authorized)
+        sinfo->sta_flags.set = BIT(NL80211_STA_FLAG_AUTHORIZED);
     sinfo->signal = -50;
     if (sta == vif) {
         sinfo->filled |= BIT_ULL(NL80211_STA_INFO_BEACON_SIGNAL_AVG) |
@@ -1269,6 +1288,28 @@ static int vwifi_dump_station(struct wiphy *wiphy,
     }
     spin_unlock_bh(&vif_list_lock);
     return ret ?: vwifi_get_station(wiphy, dev, mac, sinfo);
+}
+
+static int vwifi_del_station(struct wiphy *wiphy,
+                             vwifi_sta_dev *dev,
+                             struct station_del_parameters *params)
+{
+    struct vwifi_vif *vif = vwifi_sta_vif(dev);
+    struct vwifi_vif *sta, *tmp;
+    int ret = params->mac ? -ENOENT : 0;
+
+    if (vif->wdev.iftype != NL80211_IFTYPE_AP || vwifi_virtio_enabled)
+        return -EOPNOTSUPP;
+
+    spin_lock_bh(&vif_list_lock);
+    list_for_each_entry_safe (sta, tmp, &vif->bss_list, bss_list) {
+        if (params->mac && !ether_addr_equal(sta->ndev->dev_addr, params->mac))
+            continue;
+        vwifi_disconnect_sta(sta, params->reason_code, false);
+        ret = 0;
+    }
+    spin_unlock_bh(&vif_list_lock);
+    return ret;
 }
 
 static void vwifi_virtio_scan_complete(struct timer_list *t);
@@ -1370,6 +1411,7 @@ static int vwifi_start_ap(struct wiphy *wiphy,
     memcpy(vif->ssid, settings->ssid, settings->ssid_len);
     ether_addr_copy(vif->bssid, ndev->dev_addr);
     vif->privacy = settings->privacy;
+    vif->ap_control_port = settings->crypto.control_port;
     vif->hidden_ssid = settings->hidden_ssid != NL80211_HIDDEN_SSID_NOT_IN_USE;
     vif->channel = settings->chandef.chan;
     vif->bw = settings->chandef.width;
@@ -1531,15 +1573,25 @@ static int vwifi_change_station(struct wiphy *wiphy,
 {
     struct vwifi_vif *vif = vwifi_sta_vif(ndev);
     struct bss_sta_entry *sta_entry;
-    unsigned long flags;
     u32 key;
 
-    spin_lock_irqsave(&vwifi_virtio_lock, flags);
-    if (!vwifi_virtio_enabled) {
-        spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-        return -EINVAL;
+    if (!READ_ONCE(vwifi_virtio_enabled)) {
+        struct vwifi_vif *sta;
+        bool authorized =
+            params->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED);
+
+        spin_lock_bh(&vif_list_lock);
+        sta = vwifi_lookup_sta(vif, mac);
+        if (sta &&
+            (params->sta_flags_mask & BIT(NL80211_STA_FLAG_AUTHORIZED))) {
+            if (sta == vif)
+                sta->sta_authorized = authorized;
+            else
+                sta->ap_authorized = authorized;
+        }
+        spin_unlock_bh(&vif_list_lock);
+        return sta ? 0 : -ENOENT;
     }
-    spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
 
     /* For now, we only care about the authorized (802.1X) event. */
     if (!(params->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED)))
@@ -1802,6 +1854,7 @@ static struct cfg80211_ops vwifi_cfg_ops = {
     .del_key = vwifi_del_key,
     .set_default_key = vwifi_set_default_key,
     .change_station = vwifi_change_station,
+    .del_station = vwifi_del_station,
     .set_tx_power = vwifi_set_tx_power,
     .get_tx_power = vwifi_get_tx_power,
     .join_ibss = vwifi_join_ibss,
