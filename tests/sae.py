@@ -26,13 +26,26 @@ EOF""")
         wait("iwctl station vw1 show")
         machine.succeed("iwctl station vw1 scan")
         wait("iwctl station vw1 get-networks | grep vwifi-sae")
-        machine.succeed("timeout 20 iwctl --passphrase test-passphrase station vw1 connect vwifi-sae")
+        connect_sae = "iwctl --passphrase test-passphrase station vw1 connect vwifi-sae"
+        sae_ap = "hostapd_cli -p /run/hostapd -i vw0"
+        with subtest("Retry after the AP rejects all SAE groups"):
+            # Group 21 leaves no group in common with OWD.
+            machine.succeed(f"{sae_ap} set sae_groups 21 | grep -x OK")
+            # The station must report failure before the driver times out at 5 s.
+            status, output = machine.execute(f"timeout 4 {connect_sae}")
+            assert status == 1, (status, output)
+            wait("journalctl -u sae | grep 'Proposed group .* not enabled'")
+            wait("journalctl -u owd -I | grep 'connect-failed, status: 1'")
+            wait("iwctl station vw1 show | grep -E 'State +disconnected'")
+            machine.succeed("iw dev vw1 link | grep -F 'Not connected'",
+                            f"{sae_ap} set sae_groups 19 | grep -x OK")
+        machine.succeed(f"timeout 20 {connect_sae}")
         wait("iwctl station vw1 show | grep -E 'State +connected'")
         machine.succeed(f"iw dev vw1 link | grep 'Connected to {ap0}'",
                         "journalctl -u owd | grep netdev_external_auth_sae_tx_associate")
         wait("journalctl -u sae | grep 'Request anti-clogging token'")
         client_mac = machine.succeed("cat /sys/class/net/vw1/address").strip()
-        sta_info = f"hostapd_cli -p /run/hostapd -i vw0 sta {client_mac}"
+        sta_info = f"{sae_ap} sta {client_mac}"
         wait(f"{sta_info} | grep AUTHORIZED")
         details = machine.succeed(sta_info)
         assert "AKMSuiteSelector=00-0f-ac-8" in details and "[MFP]" in details, details

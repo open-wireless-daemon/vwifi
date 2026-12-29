@@ -72,9 +72,10 @@ The [OWE test](owe.py) connects to an AP that accepts only group 19.
 OWD retries after the AP rejects group 20, then exchanges traffic with
 the AP. Hostapd and OWD generate and process the Diffie-Hellman elements.
 
-The [SAE test](sae.py) requires hash-to-element and an anti-clogging
-token. OWD and hostapd handle external authentication using management
-frames. The station joins after both peers report success.
+The [SAE test](sae.py) starts with no common group. OWD must report
+the rejection before the driver's external authentication timeout.
+The test then enables group 19 and retries with hash-to-element and
+an anti-clogging token. The station joins after both peers report success.
 
 The [reassociation tests](reassoc.py) use a BSS Transition Management
 Request to move OWD between two OWE or SAE APs on different channels.
