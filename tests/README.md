@@ -36,6 +36,8 @@ A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
 Three more APs each offer a single pairwise cipher. The test checks
 connectivity after negotiating GCMP, GCMP-256 and CCMP-256 in turn.
+An Extended Key ID connection starts in pairwise slot 1. The test
+checks the slot number and data traffic after each of five rekeys.
 The driver passes management frames between local radios through nl80211.
 It does not encrypt data or generate or check management integrity codes.
 

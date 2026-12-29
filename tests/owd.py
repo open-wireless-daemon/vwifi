@@ -16,7 +16,8 @@ def wait(command: str) -> None:
 
 
 def start_ap(index: int, channel: int, *, ssid: str = "vwifi-test",
-             ieee80211w: int = 0, pairwise: str = "CCMP", extra: str = "") -> None:
+             ieee80211w: int = 0, pairwise: str = "CCMP",
+             key_mgmt: str = "WPA-PSK", extra: str = "") -> None:
     name = f"ap{index}"
     machine.succeed(f"ip netns add {name}; iw phy vw_phy{index} set netns name {name}")
     machine.succeed(f"""cat >/tmp/{name}.conf <<EOF
@@ -30,7 +31,7 @@ ieee80211w={ieee80211w}
 beacon_prot={int(bool(ieee80211w))}
 wpa=2
 wpa_passphrase=test-passphrase
-wpa_key_mgmt=WPA-PSK
+wpa_key_mgmt={key_mgmt}
 rsn_pairwise={pairwise}
 {extra}
 EOF""")
@@ -56,7 +57,7 @@ def connected(index: int, bssid: str, freq: int) -> None:
 machine.start()
 machine.wait_for_unit("multi-user.target")
 machine.succeed("if test -e /proc/sys/crypto/af_alg_restrict; then sysctl -w crypto.af_alg_restrict=0; fi")
-machine.succeed("modprobe cfg80211; insmod /etc/vwifi.ko station=7 fw_roam=1")
+machine.succeed("modprobe cfg80211; insmod /etc/vwifi.ko station=8 fw_roam=1")
 phy = machine.succeed("iw dev vw1 info | awk '$1 == \"wiphy\" {print $2}'").strip()
 ifindex = machine.succeed("cat /sys/class/net/vw1/ifindex").strip()
 station_path = f"/net/connman/iwd/{phy}/{ifindex}"
@@ -164,6 +165,21 @@ vht_oper_centr_freq_seg0_idx=42""")
             machine.succeed(f"timeout 20 iwctl --passphrase test-passphrase station vw1 connect {ssid}")
             connected(index, f"00:76:77:3{index}:00:00", 2462)
             machine.succeed("iwctl station vw1 disconnect", f"systemctl stop ap{index}")
+
+    with subtest("Alternate both pairwise key slots with Extended Key ID"):
+        start_ap(7, 6, ssid="vwifi-key-id", ieee80211w=2,
+                 key_mgmt="WPA-PSK-SHA256", extra="extended_key_id=2")
+        machine.succeed("iwctl station vw1 scan")
+        wait("iwctl station vw1 get-networks | grep vwifi-key-id")
+        machine.succeed("timeout 20 iwctl --passphrase test-passphrase station vw1 connect vwifi-key-id")
+        connected(7, "00:76:77:37:00:00", 2437)
+        wait("journalctl -u owd | grep 'using Extended key ID 1'")
+        for n in range(1, 6):
+            machine.succeed(f"hostapd_cli -i vw7 raw REKEY_PTK {sta_mac} | grep OK")
+            wait(f"journalctl -u ap7 | grep -c 'EAPOL-4WAY-HS-COMPLETED {sta_mac}' | grep -x {n + 1}")
+            wait(f"journalctl -u owd | grep 'using Extended key ID' | tail -1 | grep 'ID {(n + 1) % 2}'")
+            connected(7, "00:76:77:37:00:00", 2437)
+        machine.succeed("iwctl station vw1 disconnect", "systemctl stop ap7")
 
     with subtest("Remove and recreate a radio with a scan in progress"):
         machine.succeed("systemctl stop owd ap0; rmmod vwifi")

@@ -3703,6 +3703,11 @@ static int vwifi_add_radio(struct net *net,
     if (fw_roam)
         wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
     wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
+    /* cfg80211 allows pairwise slots 0 and 1 and routes SET_TX through
+     * add_key. Both operations use the same simulated key installation.
+     */
+    wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_EXT_KEY_ID);
+    wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
 
     err = vwifi_set_capabilities(wiphy, argc, argv);
     if (err)
