@@ -214,39 +214,31 @@ static struct vwifi_context *vwifi = NULL;
 
 static struct sock *nl_sk = NULL;
 
-static int denylist_check(char *dest, char *source)
+static bool denylist_matches(const char *dest, const char *source)
 {
-    if (!vwifi->denylist || !*(vwifi->denylist))
-        return 0;
+    char rule[2 * IFNAMSIZ + 8];
+    const char *entry = vwifi->denylist;
+    size_t len = scnprintf(rule, sizeof(rule), "%s denys %s\n", dest, source);
 
-    char *user_input =
-        kmalloc(sizeof(char) * (strlen(vwifi->denylist) + 1), GFP_KERNEL);
-    strncpy(user_input, vwifi->denylist, strlen(vwifi->denylist));
-
-    char *token = strsep(&user_input, "\n");
-    while (token) {
-        char *denylist_dest = strsep(&token, " ");
-        strsep(&token, " ");
-        char *denylist_source = token;
-        if (!strcmp(dest, denylist_dest) && !strcmp(source, denylist_source)) {
-            kfree(user_input);
-            return 1;
-        }
-        token = strsep(&user_input, "\n");
+    while (*entry) {
+        if (!strncmp(entry, rule, len))
+            return true;
+        entry = strchr(entry, '\n');
+        if (!entry)
+            break;
+        entry++;
     }
-    kfree(user_input);
-
-    return 0;
+    return false;
 }
 
-static void denylist_load(char *dlist)
+static bool denylist_check(const char *dest, const char *source)
 {
-    if (!vwifi->denylist) {
-        pr_info("vwifi->denylist have to be kmalloc first\n");
-        return;
-    }
-    memset(vwifi->denylist, '\0', MAX_DENYLIST_SIZE); /* clear the denylist */
-    strncpy(vwifi->denylist, dlist, strlen(dlist));
+    bool match;
+
+    spin_lock_bh(&vif_list_lock);
+    match = denylist_matches(dest, source);
+    spin_unlock_bh(&vif_list_lock);
+    return match;
 }
 
 static void denylist_nl_recv(struct sk_buff *skb)
@@ -255,14 +247,22 @@ static void denylist_nl_recv(struct sk_buff *skb)
     int pid;
     struct sk_buff *skb_out;
     char *msg = "vwifi has received your denylist";
-    int msg_size = strlen(msg);
+    int msg_size = strlen(msg) + 1;
+    size_t len;
 
     nlh = (struct nlmsghdr *) skb->data;
 
-    denylist_load((char *) nlmsg_data(nlh));
+    if (!nlmsg_ok(nlh, skb->len))
+        return;
+
+    spin_lock_bh(&vif_list_lock);
+    len = min_t(size_t, nlmsg_len(nlh), MAX_DENYLIST_SIZE - 1);
+    memcpy(vwifi->denylist, nlmsg_data(nlh), len);
+    vwifi->denylist[len] = 0;
+    spin_unlock_bh(&vif_list_lock);
 
     /* pid of sending process */
-    pid = nlh->nlmsg_pid;
+    pid = NETLINK_CB(skb).portid;
 
     skb_out = nlmsg_new(msg_size, 0);
     if (!skb_out) {
@@ -272,7 +272,7 @@ static void denylist_nl_recv(struct sk_buff *skb)
 
     nlh = nlmsg_put(skb_out, 0, 0, NLMSG_DONE, msg_size, 0);
     NETLINK_CB(skb_out).dst_group = 0; /* unicast group */
-    strncpy(nlmsg_data(nlh), msg, msg_size);
+    memcpy(nlmsg_data(nlh), msg, msg_size);
 
     if (nlmsg_unicast(nl_sk, skb_out, pid) < 0)
         pr_info("netlink: Error while sending back to user\n");
@@ -3367,7 +3367,9 @@ static int __init vwifi_init(void)
     INIT_LIST_HEAD(&vwifi->vif_list);
     INIT_LIST_HEAD(&vwifi->ap_list);
     INIT_LIST_HEAD(&vwifi->ibss_list);
-    vwifi->denylist = kmalloc(sizeof(char) * MAX_DENYLIST_SIZE, GFP_KERNEL);
+    vwifi->denylist = kzalloc(MAX_DENYLIST_SIZE, GFP_KERNEL);
+    if (!vwifi->denylist)
+        goto cfg80211_add;
 
     for (int i = 0; i < station; i++) {
         struct wiphy *wiphy = vwifi_cfg80211_add();
