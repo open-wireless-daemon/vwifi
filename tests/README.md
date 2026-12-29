@@ -154,16 +154,34 @@ waits for that station deletion or until 100 ms after departure before
 adding the station again. OWE and external SAE already wait for an AP
 reply during setup.
 
-On Linux 6.12.121 the P2P client can still fail to rejoin after WPS.
-OWD can send the next connection request before cfg80211 processes the
-disconnect. In that case OWD logs `p2p_netdev_connect_cb() result: 2`
-before the disconnect notification and the kernel's `cfg80211:rdev_connect`
-tracepoint shows only the WPS connection. Linux commit `145e565664c7`
-processes pending events before a new connection request. The test
-requires a successful rejoin on every kernel.
-
 The guest has no external network interface. It enables AF_ALG for OWD on
 kernels that restrict it by default.
+
+## Switching networks after a disconnect
+
+The [reconnect test](reconnect.py) asks OWD to switch from a WPA network
+to an open network 200 times. OWD handles each disconnect internally.
+The test checks the connected network over D-Bus and waits for hostapd
+to remove the old station before reusing that AP. Recovery attempts
+after a failure do not count as successful switches.
+
+```sh
+nix build --no-link -L -f tests/owd.nix reconnect --argstr series 6.12
+nix build --no-link -L -f tests/owd.nix reconnect --argstr series 7.3
+```
+
+This stress test runs separately because it can reproduce a race in OWD.
+On Linux 6.12.121 and 7.3.8, vwifi calls `cfg80211_disconnected()` before
+returning from the disconnect operation, as brcmfmac does. That call
+queues an event. When OWD reconnects from the command reply callback,
+cfg80211 may still have the old SSID. It rejects the new SSID with
+`EALREADY` before calling the driver's connect operation. The P2P client
+can also fail to rejoin after WPS.
+
+Neither pinned kernel includes Linux commit `145e565664c7`, which drains
+pending events before a connect or disconnect. Waiting for the MLME
+disconnect notification in userspace also covers drivers that report
+completion later from firmware.
 
 ## Controlling a test
 

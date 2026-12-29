@@ -28,15 +28,20 @@ let
     inherit pkgs;
     hostapdConfig = builtins.path { path = "${owdSrc}/doc/hostapd.config"; };
   };
-  test = pkgs.testers.runNixOSTest {
-    name = "vwifi-owd-${series}";
-    globalTimeout = 240;
+  run = reconnect: pkgs.testers.runNixOSTest {
+    name = "vwifi-owd-${series}" + lib.optionalString reconnect "-reconnect";
+    globalTimeout = if reconnect then 900 else 240;
     nodes.machine = {
       boot.kernelPackages = pkgs.linuxPackagesFor kernel;
       environment.etc."vwifi.ko".source = "${module}/vwifi.ko";
       environment.etc."p2p.conf".source = owdSrc + "/autotests/testP2P/rad1-p2p.conf";
       boot.kernelModules = [ "af_alg" "algif_hash" "algif_skcipher" "algif_aead" ];
       hardware.firmware = [ pkgs.wireless-regdb ];
+      # Keep the serial console from blocking journal writers during the loop.
+      services.journald.settings.Journal = lib.mkIf reconnect {
+        MaxLevelConsole = lib.mkForce "warning";
+        RateLimitIntervalSec = 0;
+      };
       networking.useDHCP = false;
       networking.firewall.enable = false;
       virtualisation = {
@@ -67,31 +72,34 @@ let
       };
       system.stateVersion = "26.05";
     };
-    testScript = lib.concatMapStringsSep "\n" builtins.readFile [
-      ./owd.py
-      ./namespaces.py
-      ./adhoc.py
-      ./psk.py
-      ./ft.py
-      ./owe.py
-      ./sae.py
-      ./reassoc.py
-      ./interfaces.py
-      ./obss.py
-      ./p2p.py
-      ./mgmt.py
-      ./delay.py
-      ./dpp.py
-      ./scans.py
-      ./measurement.py
-      ./ap.py
-      ./dhcp.py
-    ] + ''
-      # systemctl stop can succeed even when the daemon crashes on exit.
-      machine.fail("journalctl -b -u owd -u owd-adhoc -u owd-managed | grep -E 'Aborting .signal|Failed with result'")
-    '';
+    testScript = if reconnect then builtins.readFile ./reconnect.py else
+      lib.concatMapStringsSep "\n" builtins.readFile [
+        ./owd.py
+        ./namespaces.py
+        ./adhoc.py
+        ./psk.py
+        ./ft.py
+        ./owe.py
+        ./sae.py
+        ./reassoc.py
+        ./interfaces.py
+        ./obss.py
+        ./p2p.py
+        ./mgmt.py
+        ./delay.py
+        ./dpp.py
+        ./scans.py
+        ./measurement.py
+        ./ap.py
+        ./dhcp.py
+      ] + ''
+        # systemctl stop can succeed even when the daemon crashes on exit.
+        machine.fail("journalctl -b -u owd -u owd-adhoc -u owd-managed | grep -E 'Aborting .signal|Failed with result'")
+      '';
   };
+  test = run false;
 in {
+  reconnect = run true;
   inherit module owd;
   inherit test;
   inherit (test) driver;
