@@ -52,11 +52,16 @@ let
           StateDirectory = "iwd";
         };
       };
+      systemd.services.owd-adhoc.serviceConfig = {
+        ExecStart = "${owd}/libexec/iwd -d -i vw0,vw1";
+        StateDirectory = "iwd";
+      };
       system.stateVersion = "26.05";
     };
     testScript = lib.concatMapStringsSep "\n" builtins.readFile [
       ./owd.py
       ./namespaces.py
+      ./adhoc.py
     ];
   };
 in {
