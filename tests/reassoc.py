@@ -9,7 +9,12 @@ for akm in ("OWE", "SAE"):
                 name = f"{prefix}{index}"
                 machine.succeed(f"ip netns add {name}",
                                 f"iw phy vw_phy{index} set netns name {name}")
-                settings = "owe_groups=19" if akm == "OWE" else "sae_pwe=1\nsae_groups=19"
+                if akm == "OWE":
+                    # Make the second AP reject the first attempt. OWD
+                    # retries group 19 without a previous BSSID.
+                    settings = "owe_groups=20" if index == 0 else "owe_groups=19"
+                else:
+                    settings = "sae_pwe=1\nsae_groups=19"
                 start_ap(index, channel, prefix=prefix, ssid=ssid, key_mgmt=akm,
                          ieee80211w=2 if akm == "SAE" else 0,
                          extra=f"bss_transition=1\n{settings}")
@@ -26,6 +31,8 @@ for akm in ("OWE", "SAE"):
             machine.succeed(f"hostapd_cli -i vw0 bss_tm_req {sta_mac} "
                             f"disassoc_imminent=1 pref=1 neighbor={ap2},143,81,6,6 | grep OK")
             connected(2, ap2, 2437)
+            if akm == "OWE":
+                machine.succeed("journalctl -u owd -I | grep 'Forcing default group for vwifi-reassoc-OWE'")
             machine.fail(f"ip netns exec {prefix}0 iw dev vw0 station get {sta_mac}")
             machine.succeed("journalctl -u owd -I | grep 'old: roaming, new: connected'",
                             "iwctl station vw1 disconnect",
