@@ -47,12 +47,6 @@ static const u32 vwifi_cipher_suites[] = {
     WLAN_CIPHER_SUITE_CCMP,
 };
 
-struct vwifi_packet {
-    int datalen;
-    u8 data[ETH_DATA_LEN];
-    struct list_head list;
-};
-
 enum vwifi_state { VWIFI_READY, VWIFI_SHUTDOWN };
 
 /* Context for the whole program, so there's only single vwifi_context
@@ -90,7 +84,6 @@ struct vwifi_vif {
     u8 bssid[ETH_ALEN];
     u8 ssid[IEEE80211_MAX_SSID_LEN];
 
-    struct list_head rx_queue; /**< Head of received packet queue */
     /* Store all vwifi_vif which is in the same BSS (AP will be the head). */
     struct list_head bss_list;
     /* List entry for maintaining all vwifi_vif, which can be accessed via
@@ -210,7 +203,7 @@ static struct vwifi_context *vwifi = NULL;
 
 static struct sock *nl_sk = NULL;
 
-static bool denylist_matches(const char *dest, const char *source)
+static bool denylist_check(const char *dest, const char *source)
 {
     char rule[2 * IFNAMSIZ + 8];
     const char *entry = vwifi->denylist;
@@ -225,16 +218,6 @@ static bool denylist_matches(const char *dest, const char *source)
         entry++;
     }
     return false;
-}
-
-static bool denylist_check(const char *dest, const char *source)
-{
-    bool match;
-
-    spin_lock_bh(&vif_list_lock);
-    match = denylist_matches(dest, source);
-    spin_unlock_bh(&vif_list_lock);
-    return match;
 }
 
 static void denylist_nl_recv(struct sk_buff *skb)
@@ -562,11 +545,12 @@ static void ibss_inform_bss(struct vwifi_vif *vif)
 {
     struct vwifi_vif *ibss;
 
+    spin_lock_bh(&vif_list_lock);
     list_for_each_entry (ibss, &vwifi->ibss_list, ibss_list) {
         struct cfg80211_bss *bss = NULL;
         struct cfg80211_inform_bss data = {
-            /* the only channel */
-            .chan = &ibss->wdev.wiphy->bands[NL80211_BAND_2GHZ]->channels[0],
+            .chan = ieee80211_get_channel(vif->wdev.wiphy,
+                                          ibss->ibss_chandef.chan->center_freq),
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
             .scan_width = NL80211_BSS_CHAN_WIDTH_20,
 #endif
@@ -574,6 +558,8 @@ static void ibss_inform_bss(struct vwifi_vif *vif)
         };
         int capability = WLAN_CAPABILITY_IBSS;
 
+        if (!data.chan)
+            continue;
         if (ibss->ibss_privacy)
             capability |= WLAN_CAPABILITY_PRIVACY;
 
@@ -594,13 +580,14 @@ static void ibss_inform_bss(struct vwifi_vif *vif)
         bss = cfg80211_inform_bss_data(
             vif->wdev.wiphy, &data, CFG80211_BSS_FTYPE_UNKNOWN, ibss->bssid,
             tsf, capability, ibss->ibss_beacon_int, ibss->beacon_ie,
-            ibss->beacon_ie_len, GFP_KERNEL);
+            ibss->beacon_ie_len, GFP_ATOMIC);
 
         /* cfg80211_inform_bss_data() returns cfg80211_bss structure reference
          * counter of which should be decremented if it is unused.
          */
         cfg80211_put_bss(vif->wdev.wiphy, bss);
     }
+    spin_unlock_bh(&vif_list_lock);
 }
 
 static void vwifi_beacon_inform_bss(struct vwifi_vif *ap,
@@ -697,15 +684,14 @@ static int vwifi_ndo_open(struct net_device *dev)
     return 0;
 }
 
+static void vwifi_abort_scan(struct vwifi_vif *vif);
+
 static int vwifi_ndo_stop(struct net_device *dev)
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
-    struct vwifi_packet *pkt, *is = NULL;
-    list_for_each_entry_safe (pkt, is, &vif->rx_queue, list) {
-        list_del(&pkt->list);
-        kfree(pkt);
-    }
+
     netif_stop_queue(dev);
+    vwifi_abort_scan(vif);
     return 0;
 }
 
@@ -715,305 +701,131 @@ static struct net_device_stats *vwifi_ndo_get_stats(struct net_device *dev)
     return &vif->stats;
 }
 
-static netdev_tx_t vwifi_ndo_start_xmit(struct sk_buff *skb,
-                                        struct net_device *dev);
+static bool vwifi_ap_tx(struct vwifi_vif *ap,
+                        struct vwifi_vif *origin,
+                        struct sk_buff *skb);
 
-/* Receive a packet: retrieve, encapsulate it in an skb, and perform the
- * following operations based on the interface mode:
- *   - STA mode: Pass the skb to the upper level (protocol stack).
- *   - AP mode: Perform the following operations based on the packet type:
- *     1. Unicast: If the skb is intended for another STA, pass it to that
- *        STA and do not pass it to the protocol stack. If the skb is intended
- *        for the AP itself, pass it to the protocol stack.
- *     2. Broadcast: Pass the skb to all other STAs except the source STA, and
- *        then pass it to the protocol stack.
- *     3. Multicast: Perform the same operations as for broadcast.
- */
-static void vwifi_rx(struct net_device *dev)
+static void vwifi_rx(struct vwifi_vif *src,
+                     struct vwifi_vif *dst,
+                     struct sk_buff *skb)
 {
-    struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
-    /* socket buffer will be sended to protocol stack */
-    struct sk_buff *skb;
-    /* socket buffer will be transmitted to another STA */
-    struct sk_buff *skb1 = NULL;
-    struct vwifi_packet *pkt;
+    const struct ethhdr *eth = (const struct ethhdr *) skb->data;
 
-    if (list_empty(&vif->rx_queue)) {
-        pr_info("vwifi rx: No packet in rx_queue\n");
-        return;
-    }
+    dst->stats.rx_packets++;
+    dst->stats.rx_bytes += skb->len;
+    dst->active_time = jiffies;
 
-    if (mutex_lock_interruptible(&vif->lock))
-        goto pkt_free;
-
-    pkt = list_first_entry(&vif->rx_queue, struct vwifi_packet, list);
-
-    vif->stats.rx_packets++;
-    vif->stats.rx_bytes += pkt->datalen;
-    vif->active_time = jiffies;
-
-    mutex_unlock(&vif->lock);
-
-    /* Put raw packet into socket buffer */
-    skb = dev_alloc_skb(pkt->datalen + 2);
-    if (!skb) {
-        pr_info("vwifi rx: low on mem - packet dropped\n");
-        vif->stats.rx_dropped++;
-        goto pkt_free;
-    }
-    skb_reserve(skb, 2); /* align IP address on 16B boundary */
-    memcpy(skb_put(skb, pkt->datalen), pkt->data, pkt->datalen);
-
-    list_del(&pkt->list);
-    kfree(pkt);
-
-    if (vif->wdev.iftype == NL80211_IFTYPE_AP) {
-        struct ethhdr *eth_hdr = (struct ethhdr *) skb->data;
-
-        /* When receiving a multicast/broadcast packet, it is sent to every
-         * STA except the source STA, and then passed to the protocol stack.
-         */
-        if (is_multicast_ether_addr(eth_hdr->h_dest)) {
-            pr_info("vwifi: is_multicast_ether_addr\n");
-            skb1 = skb_copy(skb, GFP_KERNEL);
-        }
-        /* Receiving a unicast packet */
-        else {
-            /* The packet is not intended for the AP itself. Instead, it is
-             * sent to the destination STA and not passed to the protocol stack.
-             */
-            if (!ether_addr_equal(eth_hdr->h_dest, vif->ndev->dev_addr)) {
-                skb1 = skb;
-                skb = NULL;
-            }
-        }
-
-        if (skb1) {
-            pr_info("vwifi: AP %s relay:\n", vif->ndev->name);
-            vwifi_ndo_start_xmit(skb1, vif->ndev);
-        }
-
-        /* Nothing to pass to protocol stack */
-        if (!skb)
+    /* Relay unicast between stations. Group traffic also goes up the AP
+     * stack. EAPOL terminates at the authenticator, even for a group DA.
+     */
+    if (dst->wdev.iftype == NL80211_IFTYPE_AP &&
+        eth->h_proto != htons(ETH_P_PAE) &&
+        !ether_addr_equal(eth->h_dest, dst->ndev->dev_addr)) {
+        vwifi_ap_tx(dst, src, skb);
+        if (!is_multicast_ether_addr(eth->h_dest)) {
+            consume_skb(skb);
             return;
+        }
     }
 
-    /* Pass the skb to protocol stack */
-    skb->dev = dev;
-    skb->protocol = eth_type_trans(skb, dev);
-    skb->ip_summed = CHECKSUM_UNNECESSARY; /* don't check it */
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0)
-    netif_rx_ni(skb);
-#else
-    netif_rx(skb);
-#endif
-
-    return;
-
-pkt_free:
-    list_del(&pkt->list);
-    kfree(pkt);
+    /* This scrubs sender metadata when crossing network namespaces. */
+    if (dev_forward_skb(dst->ndev, skb) != NET_RX_SUCCESS)
+        dst->stats.rx_dropped++;
 }
 
-static int __vwifi_ndo_start_xmit(struct vwifi_vif *vif,
-                                  struct vwifi_vif *dest_vif,
-                                  struct sk_buff *skb)
+static bool vwifi_send(struct vwifi_vif *src,
+                       struct vwifi_vif *dst,
+                       struct sk_buff *skb)
 {
-    struct vwifi_packet *pkt = NULL;
-    struct ethhdr *eth_hdr = (struct ethhdr *) skb->data;
-    int datalen;
+    struct sk_buff *copy;
 
-    if (vif->wdev.iftype == NL80211_IFTYPE_STATION) {
-        pr_info("vwifi: STA %s (%pM) send packet to AP %s (%pM)\n",
-                vif->ndev->name, eth_hdr->h_source, dest_vif->ndev->name,
-                eth_hdr->h_dest);
-    } else if (vif->wdev.iftype == NL80211_IFTYPE_AP) {
-        pr_info("vwifi: AP %s (%pM) send packet to STA %s (%pM)\n",
-                vif->ndev->name, eth_hdr->h_source, dest_vif->ndev->name,
-                eth_hdr->h_dest);
-    } else if (vif->wdev.iftype == NL80211_IFTYPE_ADHOC) {
-        pr_info("vwifi: IBSS %s (%pM) send packet to IBSS %s (%pM)\n",
-                vif->ndev->name, eth_hdr->h_source, dest_vif->ndev->name,
-                eth_hdr->h_dest);
+    if (!netif_running(dst->ndev) ||
+        denylist_check(dst->ndev->name, src->ndev->name))
+        return false;
+
+    copy = skb_copy(skb, GFP_ATOMIC);
+    if (!copy)
+        return false;
+    vwifi_rx(src, dst, copy);
+
+    src->stats.tx_packets++;
+    src->stats.tx_bytes += skb->len;
+    src->active_time = jiffies;
+    return true;
+}
+
+static bool vwifi_ap_tx(struct vwifi_vif *ap,
+                        struct vwifi_vif *origin,
+                        struct sk_buff *skb)
+{
+    const struct ethhdr *eth = (const struct ethhdr *) skb->data;
+    struct vwifi_vif *sta;
+    bool sent = false;
+
+    list_for_each_entry (sta, &ap->bss_list, bss_list) {
+        if (sta == origin ||
+            (!is_multicast_ether_addr(eth->h_dest) &&
+             !ether_addr_equal(eth->h_dest, sta->ndev->dev_addr)))
+            continue;
+        if (origin && denylist_check(sta->ndev->name, origin->ndev->name))
+            continue;
+        sent |= vwifi_send(ap, sta, skb);
     }
-
-    pkt = kmalloc(sizeof(struct vwifi_packet), GFP_KERNEL);
-    if (!pkt) {
-        pr_info("Ran out of memory allocating packet pool\n");
-        return NETDEV_TX_OK;
-    }
-    datalen = skb->len;
-    memcpy(pkt->data, skb->data, datalen);
-    pkt->datalen = datalen;
-
-    /* enqueue packet to destination vif's rx_queue */
-    if (mutex_lock_interruptible(&dest_vif->lock))
-        goto error_before_rx_queue;
-
-    list_add_tail(&pkt->list, &dest_vif->rx_queue);
-
-    mutex_unlock(&dest_vif->lock);
-
-    if (mutex_lock_interruptible(&vif->lock))
-        goto erorr_after_rx_queue;
-
-    /* Update interface statistics */
-    vif->stats.tx_packets++;
-    vif->stats.tx_bytes += datalen;
-    vif->active_time = jiffies;
-
-    mutex_unlock(&vif->lock);
-
-    if (dest_vif->wdev.iftype == NL80211_IFTYPE_STATION) {
-        pr_info("vwifi: STA %s (%pM) receive packet from AP %s (%pM)\n",
-                dest_vif->ndev->name, eth_hdr->h_dest, vif->ndev->name,
-                eth_hdr->h_source);
-    } else if (dest_vif->wdev.iftype == NL80211_IFTYPE_AP) {
-        pr_info("vwifi: AP %s (%pM) receive packet from STA %s (%pM)\n",
-                dest_vif->ndev->name, eth_hdr->h_dest, vif->ndev->name,
-                eth_hdr->h_source);
-    } else if (dest_vif->wdev.iftype == NL80211_IFTYPE_ADHOC) {
-        pr_info("vwifi: IBSS %s (%pM) receive packet from IBSS %s (%pM)\n",
-                dest_vif->ndev->name, eth_hdr->h_dest, vif->ndev->name,
-                eth_hdr->h_source);
-    }
-
-    /* Directly send to rx_queue, simulate the rx interrupt */
-    vwifi_rx(dest_vif->ndev);
-
-    return datalen;
-
-erorr_after_rx_queue:
-    list_del(&pkt->list);
-error_before_rx_queue:
-    kfree(pkt);
-    return 0;
+    return sent;
 }
 
 static netdev_tx_t vwifi_virtio_tx(struct vwifi_vif *vif, struct sk_buff *skb);
 
-/* Network packet transmit.
- * Callback called by the kernel when packets need to be sent.
- */
 static netdev_tx_t vwifi_ndo_start_xmit(struct sk_buff *skb,
                                         struct net_device *dev)
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
-    struct vwifi_vif *dest_vif = NULL;
-    struct ethhdr *eth_hdr = (struct ethhdr *) skb->data;
+    struct vwifi_vif *peer;
+    const struct ethhdr *eth;
     unsigned long flags;
-    int err;
-    int count = 0;
+    bool sent = false;
 
     spin_lock_irqsave(&vwifi_virtio_lock, flags);
-
     if (vwifi_virtio_enabled) {
         spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
-        err = vwifi_virtio_tx(vif, skb);
-        return err;
+        return vwifi_virtio_tx(vif, skb);
     }
-
     spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
 
-    /* TX by interface of STA mode */
-    if (vif->wdev.iftype == NL80211_IFTYPE_STATION) {
-        if (vif->ap && vif->ap->ap_enabled) {
-            dest_vif = vif->ap;
+    spin_lock_bh(&vif_list_lock);
+    if (!pskb_may_pull(skb, ETH_HLEN))
+        goto out;
+    eth = (const struct ethhdr *) skb->data;
 
-            if (__vwifi_ndo_start_xmit(vif, dest_vif, skb))
-                count++;
+    switch (vif->wdev.iftype) {
+    case NL80211_IFTYPE_STATION:
+        if (vif->ap && vif->ap->ap_enabled)
+            sent = vwifi_send(vif, vif->ap, skb);
+        break;
+    case NL80211_IFTYPE_AP:
+        if (vif->ap_enabled)
+            sent = vwifi_ap_tx(vif, NULL, skb);
+        break;
+    case NL80211_IFTYPE_ADHOC:
+        list_for_each_entry (peer, &vwifi->ibss_list, ibss_list) {
+            if (peer == vif || peer->ssid_len != vif->ssid_len ||
+                memcmp(peer->ssid, vif->ssid, vif->ssid_len) ||
+                !ether_addr_equal(peer->bssid, vif->bssid))
+                continue;
+            if (is_multicast_ether_addr(eth->h_dest) ||
+                ether_addr_equal(eth->h_dest, peer->ndev->dev_addr))
+                sent |= vwifi_send(vif, peer, skb);
         }
-    }
-    /* TX by interface of AP mode */
-    else if (vif->wdev.iftype == NL80211_IFTYPE_AP) {
-        /* Find the source interface */
-        struct vwifi_vif *src_vif;
-        list_for_each_entry (src_vif, &vif->bss_list, bss_list) {
-            if (ether_addr_equal(eth_hdr->h_source, src_vif->ndev->dev_addr))
-                break;
-        }
-
-        /* Check if the packet is broadcasting */
-        if (is_broadcast_ether_addr(eth_hdr->h_dest)) {
-            list_for_each_entry (dest_vif, &vif->bss_list, bss_list) {
-                /* Don't send broadcast packet back to the source interface.
-                 */
-                if (ether_addr_equal(eth_hdr->h_source,
-                                     dest_vif->ndev->dev_addr))
-                    continue;
-
-                /* Don't send packet from dest_vif's denylist */
-                if (denylist_check(dest_vif->ndev->name, src_vif->ndev->name))
-                    continue;
-
-                if (__vwifi_ndo_start_xmit(vif, dest_vif, skb))
-                    count++;
-            }
-        }
-        /* The packet is unicasting */
-        else {
-            list_for_each_entry (dest_vif, &vif->bss_list, bss_list) {
-                if (ether_addr_equal(eth_hdr->h_dest,
-                                     dest_vif->ndev->dev_addr)) {
-                    if (!denylist_check(dest_vif->ndev->name,
-                                        src_vif->ndev->name) &&
-                        __vwifi_ndo_start_xmit(vif, dest_vif, skb))
-                        count++;
-                    break;
-                }
-            }
-        }
-    }
-    /* TX by interface of IBSS(ad-hoc) mode */
-    else if (vif->wdev.iftype == NL80211_IFTYPE_ADHOC) {
-        /* Check if the packet is broadcasting */
-        if (is_broadcast_ether_addr(eth_hdr->h_dest)) {
-            list_for_each_entry (dest_vif, &vwifi->ibss_list, ibss_list) {
-                /* Don't send broadcast packet back to the source interface.
-                 */
-                if (ether_addr_equal(eth_hdr->h_source,
-                                     dest_vif->ndev->dev_addr))
-                    continue;
-                /* Don't send packet from dest_vif's denylist */
-                if (denylist_check(dest_vif->ndev->name, vif->ndev->name))
-                    continue;
-                /* Don't send packet to device with different SSID. */
-                if (strcmp(vif->ssid, dest_vif->ssid))
-                    continue;
-                /* Don't send packet to device with different BSSID. */
-                if (!ether_addr_equal(vif->bssid, dest_vif->bssid))
-                    continue;
-                if (__vwifi_ndo_start_xmit(vif, dest_vif, skb))
-                    count++;
-            }
-        }
-        /* The packet is unicasting */
-        else {
-            list_for_each_entry (dest_vif, &vwifi->ibss_list, ibss_list) {
-                if (ether_addr_equal(eth_hdr->h_dest,
-                                     dest_vif->ndev->dev_addr)) {
-                    /* Don't send packet from dest_vif's denylist */
-                    if (denylist_check(dest_vif->ndev->name, vif->ndev->name))
-                        continue;
-                    /* Don't send packet to device with different SSID. */
-                    if (strcmp(vif->ssid, dest_vif->ssid))
-                        continue;
-                    /* Don't send packet to device with different BSSID. */
-                    if (!ether_addr_equal(vif->bssid, dest_vif->bssid))
-                        continue;
-                    if (__vwifi_ndo_start_xmit(vif, dest_vif, skb))
-                        count++;
-                }
-            }
-        }
+        break;
+    default:
+        break;
     }
 
-    if (!count)
+out:
+    if (!sent)
         vif->stats.tx_dropped++;
-
-    /* Don't forget to cleanup skb, as its ownership moved to xmit callback. */
+    spin_unlock_bh(&vif_list_lock);
     dev_kfree_skb(skb);
-
     return NETDEV_TX_OK;
 }
 
@@ -1512,7 +1324,6 @@ static int vwifi_interface_add(struct wiphy *wiphy)
     mutex_init(&vif->lock);
     mutex_init(&vif->bss_sta_table_lock);
     INIT_LIST_HEAD(&vif->bss_list);
-    INIT_LIST_HEAD(&vif->rx_queue);
     INIT_LIST_HEAD(&vif->ap_list);
     INIT_LIST_HEAD(&vif->ibss_list);
     hash_init(vif->bss_sta_table);
@@ -1918,70 +1729,53 @@ static int vwifi_change_station(struct wiphy *wiphy,
     return 0;
 }
 
-/* Unregister and free a virtual interface identified by @vif->ndev. */
-static int vwifi_delete_interface(struct vwifi_vif *vif)
+/* NETDEV_DOWN reclaims the scan request. Stop each producer before its
+ * consumer and never hold vif->lock across cancel_work_sync().
+ */
+static void vwifi_abort_scan(struct vwifi_vif *vif)
 {
-    struct vwifi_packet *pkt = NULL, *safe = NULL;
+    struct cfg80211_scan_info info = {.aborted = true};
+
+    cancel_work_sync(&vif->ws_scan);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 84)
+    timer_delete_sync(&vif->scan_timeout);
+    timer_delete_sync(&vif->scan_complete);
+#else
+    del_timer_sync(&vif->scan_timeout);
+    del_timer_sync(&vif->scan_complete);
+#endif
+    cancel_work_sync(&vif->ws_scan_timeout);
+    if (vif->scan_request) {
+        cfg80211_scan_done(vif->scan_request, &info);
+        vif->scan_request = NULL;
+    }
+}
+
+static void vwifi_delete_interface(struct vwifi_vif *vif)
+{
     struct wiphy *wiphy = vif->wdev.wiphy;
     struct bss_sta_entry *sta_ent;
     struct hlist_node *tmp;
     int bkt;
 
-    /* Stop TX queue, and delete the pending packets */
-    netif_stop_queue(vif->ndev);
-    list_for_each_entry_safe (pkt, safe, &vif->rx_queue, list) {
-        list_del(&pkt->list);
-        kfree(pkt);
-    }
-
-    hash_for_each_safe (vif->bss_sta_table, bkt, tmp, sta_ent, node)
-        kfree(sta_ent);
-
-    if (vif->wdev.iftype == NL80211_IFTYPE_STATION) {
-        if (mutex_lock_interruptible(&vif->lock))
-            return -ERESTARTSYS;
-
-        cancel_work_sync(&vif->ws_scan);
-        cancel_work_sync(&vif->ws_scan_timeout);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 84)
-        timer_delete_sync(&vif->scan_complete);
-#else
-        del_timer_sync(&vif->scan_complete);
-#endif
-
-        /* If there's a pending scan, call cfg80211_scan_done to finish it. */
-        if (vif->scan_request) {
-            struct cfg80211_scan_info info = {.aborted = true};
-
-            cfg80211_scan_done(vif->scan_request, &info);
-            vif->scan_request = NULL;
-        }
-
-        /* Make sure that no work is queued */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 84)
-        timer_delete_sync(&vif->scan_timeout);
-#else
-        del_timer_sync(&vif->scan_timeout);
-#endif
-        cancel_work_sync(&vif->ws_connect);
-        cancel_work_sync(&vif->ws_disconnect);
-
-        mutex_unlock(&vif->lock);
-    }
+    /* cfg80211 runs the normal stop_ap/disconnect path on unregister.
+     * ndo_stop also drains pending scans before the request is released.
+     */
+    unregister_netdev(vif->ndev);
+    cancel_work_sync(&vif->ws_connect);
+    cancel_work_sync(&vif->ws_disconnect);
 
     spin_lock_bh(&vif_list_lock);
     list_del(&vif->list);
     spin_unlock_bh(&vif_list_lock);
 
-    /* Deallocate net_device */
-    unregister_netdev(vif->ndev);
-    free_netdev(vif->ndev);
-
-    /* Deallocate wiphy device */
+    hash_for_each_safe (vif->bss_sta_table, bkt, tmp, sta_ent, node) {
+        hash_del(&sta_ent->node);
+        kfree(sta_ent);
+    }
     wiphy_unregister(wiphy);
+    free_netdev(vif->ndev);
     wiphy_free(wiphy);
-
-    return 0;
 }
 
 /* Set transmit power for the virtual interface */
@@ -2058,11 +1852,16 @@ static int vwifi_join_ibss(struct wiphy *wiphy,
                            struct cfg80211_ibss_params *params)
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(ndev);
-    /* Validate vif pointer */
-    if (!vif)
+
+    if (!params->chandef.chan || params->ie_len > sizeof(vif->beacon_ie))
         return -EINVAL;
-    if (mutex_lock_interruptible(&vif->lock))
-        return -ERESTARTSYS;
+
+    spin_lock_bh(&vif_list_lock);
+    if (!list_empty(&vif->ibss_list)) {
+        spin_unlock_bh(&vif_list_lock);
+        return -EALREADY;
+    }
+
     /* Retrieve IBSS configuration parameters */
     memcpy(vif->ssid, params->ssid, params->ssid_len);
     vif->ibss_chandef = params->chandef;
@@ -2087,7 +1886,8 @@ static int vwifi_join_ibss(struct wiphy *wiphy,
         }
     }
     vif->beacon_ie_len = params->ie_len;
-    memcpy(vif->beacon_ie, params->ie, params->ie_len);
+    if (params->ie_len)
+        memcpy(vif->beacon_ie, params->ie, params->ie_len);
     vif->ibss_beacon_int = params->beacon_interval;
     vif->ibss_basic_rates = params->basic_rates;
     vif->ibss_channel_fixed = params->channel_fixed;
@@ -2102,18 +1902,11 @@ static int vwifi_join_ibss(struct wiphy *wiphy,
     vif->ibss_wep_keys = params->wep_keys;
     vif->ibss_wep_tx_key = params->wep_tx_key;
 
-    mutex_unlock(&vif->lock);
-
-    /* Insert ibss into global ibss_list */
-    if (mutex_lock_interruptible(&vwifi->lock))
-        return -ERESTARTSYS;
-
     list_add_tail(&vif->ibss_list, &vwifi->ibss_list);
+    spin_unlock_bh(&vif_list_lock);
 
-    mutex_unlock(&vwifi->lock);
-
-    pr_info("vwifi : %s join %s.\n", vif->ndev->name, vif->ssid);
-
+    pr_info("vwifi: %s joined %.*s\n", ndev->name, (int) vif->ssid_len,
+            vif->ssid);
     return 0;
 }
 
@@ -2121,19 +1914,13 @@ static int vwifi_join_ibss(struct wiphy *wiphy,
 static int vwifi_leave_ibss(struct wiphy *wiphy, struct net_device *ndev)
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(ndev);
-    /* Validate vif pointer */
-    if (!vif)
-        return -EINVAL;
-    /* Remove ibss from global ibss_list */
-    if (mutex_lock_interruptible(&vwifi->lock))
-        return -ERESTARTSYS;
 
-    list_del(&vif->ibss_list);
+    spin_lock_bh(&vif_list_lock);
+    list_del_init(&vif->ibss_list);
+    spin_unlock_bh(&vif_list_lock);
 
-    mutex_unlock(&vwifi->lock);
-
-    pr_info("vwifi : %s leave %s.\n", vif->ndev->name, vif->ssid);
-
+    pr_info("vwifi: %s left %.*s\n", ndev->name, (int) vif->ssid_len,
+            vif->ssid);
     return 0;
 }
 
