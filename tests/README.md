@@ -30,6 +30,9 @@ AP shutdown, radio removal during a scan and hidden SSID discovery.
 
 A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
+The test toggles the Hotspot 2.0 DGAF Disable bit in the beacon and checks
+that it blocks broadcast ARP requests from the AP while allowing requests
+from the station and unicast replies in both directions.
 The AP switches channels while the station stays connected. The test
 also stops the AP during a second channel switch countdown.
 Three more APs each offer a single pairwise cipher. The test checks

@@ -48,6 +48,9 @@ MODULE_DESCRIPTION("virtual cfg80211 driver");
 #define VWIFI_MAX_PMKIDS 16
 #define VWIFI_STATUS_INVALID_PMKID 53
 
+#define VWIFI_HS20_INDICATION 0x10
+#define VWIFI_HS20_DGAF_DISABLED BIT(0)
+
 #define SCAN_TIMEOUT_MS 100 /*< millisecond */
 
 /* Names match OWD's hw.conf and tools/hwsim.c. */
@@ -145,6 +148,7 @@ struct vwifi_pmkid {
 
 struct vwifi_beacon {
     u16 capability;
+    bool dgaf_disabled;
     size_t assocresp_ies_len;
     u8 assocresp_ies[IEEE80211_MAX_DATA_LEN];
     u32 len;
@@ -796,6 +800,7 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
     size_t offset = DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN;
     size_t head = vif->ap_enabled ? bcn->head_len : 0;
     size_t tail = vif->ap_enabled ? bcn->len - head : 0;
+    const struct element *hs20;
 
     if (beacon->head) {
         if (beacon->head_len < offset)
@@ -856,6 +861,10 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
 
     bcn->head_len = head;
     bcn->len = head + tail;
+    hs20 = cfg80211_find_vendor_elem(WLAN_OUI_WFA, VWIFI_HS20_INDICATION,
+                                     bcn->ies, bcn->len);
+    bcn->dgaf_disabled = hs20 && hs20->datalen >= 5 &&
+                         (hs20->data[4] & VWIFI_HS20_DGAF_DISABLED);
     if (!bcn->probe_template)
         vwifi_build_probe(vif, bcn);
     return 0;
@@ -1990,6 +1999,13 @@ static bool vwifi_ap_tx(struct vwifi_vif *ap,
     const struct ethhdr *eth = (const struct ethhdr *) skb->data;
     struct vwifi_vif *sta;
     bool sent = false;
+
+    /* Hotspot 2.0 disables downstream group-addressed forwarding. This
+     * also covers group traffic relayed from another station.
+     */
+    if (ap->beacon.dgaf_disabled && is_multicast_ether_addr(eth->h_dest) &&
+        eth->h_proto != htons(ETH_P_PAE))
+        return false;
 
     list_for_each_entry (sta, &ap->bss_list, bss_list) {
         if (sta == origin ||

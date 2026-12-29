@@ -174,6 +174,20 @@ vht_oper_centr_freq_seg0_idx=42""")
         connected(3, "00:76:77:33:00:00", 2462)
         machine.succeed(f"hostapd_cli -i vw3 sta {sta_mac} | grep -F '[MFP]'")
 
+    with subtest("Disable downstream group forwarding on a running AP"):
+        # Toggle the DGAF bit in the Hotspot 2.0 Indication element.
+        # ARP requests are broadcasts and the replies are unicast.
+        cli = "hostapd_cli -i vw3"
+        downstream = "ip netns exec ap3 arping -b -f -c 1 -w 1 -I vw3 192.0.2.10"
+        machine.succeed(downstream,
+                        f"{cli} set vendor_elements dd05506f9a1001 | grep -x OK",
+                        f"{cli} update_beacon | grep -x OK")
+        machine.fail(downstream)
+        machine.succeed("arping -b -f -c 1 -w 1 -I vw1 192.0.2.4",
+                        f"{cli} set vendor_elements dd05506f9a1000 | grep -x OK",
+                        f"{cli} update_beacon | grep -x OK",
+                        downstream)
+
     with subtest("Follow the AP to channel 2 without reassociating"):
         machine.succeed("hostapd_cli -i vw3 chan_switch 5 2417 | grep -x OK")
         wait("journalctl -u ap3 | grep 'AP-CSA-FINISHED freq=2417'")
