@@ -1,5 +1,9 @@
+#include <linux/debugfs.h>
 #include <linux/etherdevice.h>
 #include <linux/hashtable.h>
+#if __has_include(<linux/hex.h>)
+#include <linux/hex.h>
+#endif
 #include <linux/hrtimer.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -191,6 +195,8 @@ struct vwifi_vif {
     /* Transmit power */
     s32 tx_power;
 };
+
+static DEFINE_MUTEX(vwifi_control_lock);
 
 static int station = 2;
 module_param(station, int, 0444);
@@ -1941,6 +1947,9 @@ static void vwifi_free(void)
     kfree(vwifi);
 }
 
+/* Radio creation and deletion are serialized by vwifi_control_lock once
+ * the control file is published. vif_list_lock protects readers in softirq.
+ */
 static struct vwifi_vif *vwifi_find_radio(const char *name)
 {
     struct vwifi_vif *vif, *found = NULL;
@@ -1955,6 +1964,18 @@ static struct vwifi_vif *vwifi_find_radio(const char *name)
     }
     rtnl_unlock();
     return found;
+}
+
+static int vwifi_del_radio(const char *name)
+{
+    struct vwifi_vif *vif;
+
+    vif = vwifi_find_radio(name);
+    if (!vif)
+        return -ENODEV;
+
+    vwifi_delete_interface(vif);
+    return 0;
 }
 
 static int vwifi_add_radio(const char *name, const u8 *addr)
@@ -2897,7 +2918,7 @@ static void vwifi_virtio_remove_vqs(struct virtio_device *vdev)
 }
 
 /* For now, we only support virtio when station=1 */
-static int vwifi_virtio_probe(struct virtio_device *vdev)
+static int vwifi_virtio_probe_locked(struct virtio_device *vdev)
 {
     struct vwifi_vif *vif;
     unsigned long flags;
@@ -2915,9 +2936,13 @@ static int vwifi_virtio_probe(struct virtio_device *vdev)
         return -EINVAL;
     }
 
+    spin_lock_bh(&vif_list_lock);
+    if (!list_is_singular(&vwifi->vif_list)) {
+        spin_unlock_bh(&vif_list_lock);
+        return -EINVAL;
+    }
     vif = list_first_entry(&vwifi->vif_list, struct vwifi_vif, list);
-    if (!vif)
-        return -ENOENT;
+    spin_unlock_bh(&vif_list_lock);
 
     /* We assum VIRTIO_NET_F_MRG_RXBUF feature is off on the device */
     if (virtio_has_feature(vdev, VIRTIO_F_VERSION_1))
@@ -2952,15 +2977,31 @@ static int vwifi_virtio_probe(struct virtio_device *vdev)
     return 0;
 }
 
+/* Don't allow a hotplugged virtio device to race radio removal. */
+static int vwifi_virtio_probe(struct virtio_device *vdev)
+{
+    int err;
+
+    mutex_lock(&vwifi_control_lock);
+    err = vwifi_virtio_probe_locked(vdev);
+    mutex_unlock(&vwifi_control_lock);
+    return err;
+}
+
 static void vwifi_virtio_remove(struct virtio_device *vdev)
 {
+    unsigned long flags;
+
+    mutex_lock(&vwifi_control_lock);
+    spin_lock_irqsave(&vwifi_virtio_lock, flags);
     vwifi_virtio_enabled = false;
+    spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
 
     cancel_work_sync(&vwifi_virtio_rx);
 
     vwifi_virtio_remove_vqs(vdev);
+    mutex_unlock(&vwifi_control_lock);
 }
-
 
 /* vwifi virtio device id table */
 static const struct virtio_device_id id_table[] = {
@@ -2982,6 +3023,76 @@ static struct virtio_driver virtio_vwifi = {
     .probe = vwifi_virtio_probe,
     .remove = vwifi_virtio_remove,
 };
+
+/* Use wiphy names because interface names can repeat across namespaces. */
+static int vwifi_control(int argc, char **argv)
+{
+    u8 mac[ETH_ALEN];
+
+    if (argc < 2)
+        return -EINVAL;
+    if (vwifi_virtio_enabled)
+        return -EOPNOTSUPP;
+
+    if (argc == 3 && !strcmp(argv[0], "add")) {
+        if (strlen(argv[2]) != 17 || !mac_pton(argv[2], mac))
+            return -EINVAL;
+        return vwifi_add_radio(argv[1], mac);
+    }
+    if (argc == 2 && !strcmp(argv[0], "del"))
+        return vwifi_del_radio(argv[1]);
+
+    return -EINVAL;
+}
+
+static ssize_t vwifi_control_write(struct file *file,
+                                   const char __user *buf,
+                                   size_t len,
+                                   loff_t *pos)
+{
+    char command[192];
+    char **argv;
+    int argc, err;
+
+    if (!capable(CAP_NET_ADMIN))
+        return -EPERM;
+    if (!len || len >= sizeof(command))
+        return -EINVAL;
+    if (copy_from_user(command, buf, len))
+        return -EFAULT;
+    if (memchr(command, 0, len))
+        return -EINVAL;
+    command[len] = 0;
+    argv = argv_split(GFP_KERNEL, command, &argc);
+    if (!argv)
+        return -ENOMEM;
+    mutex_lock(&vwifi_control_lock);
+    err = vwifi_control(argc, argv);
+    mutex_unlock(&vwifi_control_lock);
+    argv_free(argv);
+    if (err)
+        return err;
+    return len;
+}
+
+static const struct file_operations vwifi_control_fops = {
+    .owner = THIS_MODULE,
+    .write = vwifi_control_write,
+};
+
+static struct dentry *vwifi_debugfs;
+
+static void vwifi_debugfs_init(void)
+{
+    vwifi_debugfs = debugfs_create_dir("vwifi", NULL);
+    debugfs_create_file("control", 0200, vwifi_debugfs, NULL,
+                        &vwifi_control_fops);
+}
+
+static void vwifi_debugfs_exit(void)
+{
+    debugfs_remove_recursive(vwifi_debugfs);
+}
 
 static int __init vwifi_init(void)
 {
@@ -3027,6 +3138,7 @@ static int __init vwifi_init(void)
     if (err)
         goto release_netlink;
 
+    vwifi_debugfs_init();
     return 0;
 
 release_netlink:
@@ -3038,6 +3150,8 @@ free_radios:
 
 static void __exit vwifi_exit(void)
 {
+    vwifi_debugfs_exit();
+
     unregister_virtio_driver(&virtio_vwifi);
     netlink_kernel_release(nl_sk);
     vwifi_free();
