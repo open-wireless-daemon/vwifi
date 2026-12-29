@@ -1,25 +1,86 @@
-# vwifi: A Simple Virtual Wireless Driver for Linux
+# vwifi for Linux FullMAC tests
 
-`vwifi` implements a minimal interface to provide essential functionalities,
-such as scanning for dummy Wi-Fi networks, establishing connections, and
-disconnecting from them.
+This fork lets OWD and `wpa_supplicant` drive the Linux
+[cfg80211](https://www.kernel.org/doc/html/latest/driver-api/80211/cfg80211.html)
+FullMAC interface in a VM. Run `hostapd` or OWD on a second virtual radio
+to exercise scanning, association, authentication, roaming and disconnects.
+The driver also supports ad hoc networks and P2P groups.
 
-It is built upon the [cfg80211 subsystem](https://www.kernel.org/doc/html/latest/driver-api/80211/cfg80211.html),
-which supports FullMAC drivers. A station running OWD or `wpa_supplicant`
-can connect to a `hostapd` access point. The daemons exchange WPA2 handshake
-frames and authorize the link. The driver simulates key installation and
-forwards data without encryption.
+Each radio has a wiphy and a replaceable network interface. OWD can manage
+the interface itself, including recreating a station after running an AP.
+The [OWD VM tests](tests/README.md) check both ends of each connection and
+send traffic between network namespaces.
 
-The [OWD FullMAC tests](tests/README.md) run in a NixOS VM. They show how to
-create radios, control signal strength, trigger firmware roaming, and drop or
-delay frames in non-virtio mode.
+## What the driver simulates
 
-Moreover, when running on hypervisors like QEMU, `vwifi` functions as a virtio-net
-driver, allowing for inter-guest communication.
+Peers exchange Ethernet frames, including EAPOL, and selected 802.11
+management frames. The local station management entity (SME) models some
+connection exchanges using only the frame subtype. Signal strength and
+frame loss come from test settings. There is no radio propagation model.
+The driver tracks authorization and simulates key installation. **Data
+frames travel in plaintext**, even when peers complete a WPA handshake.
 
-## Prerequisite
+Use the local medium for FullMAC tests. The separate
+[virtio-net mode](#testing-environment-virtio) connects guests through a
+hypervisor and does not support the debugfs controls below.
 
-The following packages must be installed before building `vwifi`.
+## Running a FullMAC test
+
+The [test instructions](tests/README.md) include a NixOS VM that builds
+the module, OWD and the peer daemons. To build only the module with kbuild,
+point `KDIR` at a prepared kernel build directory.
+
+```sh
+make -C "$KDIR" M="$PWD" modules
+make -C "$KDIR" M="$PWD" modules_install INSTALL_MOD_PATH="$PWD/staging"
+```
+
+For manual testing, run the following as root in a disposable guest with
+debugfs mounted. Start with no radios and create both ends of a link in
+the same network namespace.
+
+```sh
+modprobe cfg80211
+insmod ./vwifi.ko station=0
+ctl=/sys/kernel/debug/vwifi/control
+echo 'add client 02:00:00:00:00:01 features=fw_roam,psk_offload' > "$ctl"
+echo 'add access-point 02:00:00:00:00:02 features=ap_mlme' > "$ctl"
+ip netns add ap
+iw phy access-point set netns name ap
+echo 'signal client access-point -45' > "$ctl"
+echo 'mgmt_filter access-point client d0 1 24 0505 action=pass' > "$ctl"
+cat "$ctl"
+```
+
+Start the AP in `ap` and OWD in the original namespace. The creating
+namespace owns the radios, their rules and their shared medium even
+after a move. Separate test workers can reuse MAC addresses in independent
+groups. Use unique wiphy names across the machine. Deleting a group's
+namespace cleans up its radios and pending frames.
+
+Each write sets one [control command](tests/README.md#commands).
+Use `add` and `del` to manage radios, `signal` to set received power,
+`roam` to trigger a firmware roam and `disconnect` to simulate an AP
+disconnect. Use `filter` to drop or delay data and `mgmt_filter` to
+count, drop or delay management frames or suppress just the ACK.
+[Reading the file](tests/README.md#reading-the-control-file) lists the
+group's radios, overrides, rules and remaining counts.
+
+The optional `features=` list on `add` accepts three names, off by default.
+
+- `fw_roam` advertises firmware roaming on a station.
+- `psk_offload` runs the WPA2-PSK four-way handshake in the station driver
+  using the PMK supplied by OWD. The AP verifies the handshake.
+- `ap_mlme` lets hostapd exchange management frames with the station.
+  For [over-the-air FT-PSK roaming](tests/ft.py), enable this on both APs
+  and the two station features on the client. Use CCMP with PMF disabled.
+
+See the [radio options](tests/README.md#commands) for disabling individual
+interface types and ciphers, and for the supported FT configuration.
+
+## Manual test prerequisites
+
+The examples below start in a fresh guest and use five initial radios.
 
 To compile the kernel driver successfully, the package versions of the currently used kernel,
 kernel-devel, and kernel-headers need to be matched. Run the following command to install the required kernel headers:
@@ -40,13 +101,10 @@ $ pip3 install numpy matplotlib
 ```
 
 ## Testing environment (non-virtio)
-To test the network environment effectively, we utilize **Linux network namespaces**. These namespaces isolate network environments from the host system, providing distinct instances of network stacks with independent routes, firewall rules, and network devices.
+In the examples below, create the radios together, then move each wiphy
+to a separate network namespace. This makes the kernel send test traffic
+over the simulated link instead of routing it locally via loopback.
 
-Without network namespaces, virtual interfaces created within the same namespace use the loopback device for packet transmission between them, as the kernel recognizes them as residing on the same host.
-
-In our testing setup, all interfaces created by `vwifi` are placed within an isolated network namespace. This approach ensures that each virtual interface operates independently, facilitating comprehensive testing of networking functionalities without interference from the host's network configuration.
-
-Below, we will conduct two separate tests: Infrastructure BSS and Independent BSS.
 ### Infrastructure BSS
 <p align="center"><img src="assets/vwifi.png" alt="logo image" width=60%></p>
 
@@ -140,126 +198,21 @@ phy#1
 		txpower 0.00 dBm
 ```
 
-As observed, each interface has its own phy (`struct wiphy`), allowing them to be placed into separate network namespaces.
-
-### Dumping Wireless Information
-
-To obtain wireless information, execute the following command:
-```shell
-$ sudo iw list
-```
-
-Reference output:
-```
-Wiphy vw_phy4
-(... omit)
-Wiphy vw_phy3
-(... omit)
-Wiphy vw_phy2
-(... omit)
-Wiphy vw_phy1
-(... omit)
-Wiphy vw_phy0
-	wiphy index: 0
-	max # scan SSIDs: 69
-	max scan IEs length: 0 bytes
-	max # sched scan SSIDs: 0
-	max # match sets: 0
-	Retry short limit: 7
-	Retry long limit: 4
-	Coverage class: 0 (up to 0m)
-	Supported Ciphers:
-		* WEP40 (00-0f-ac:1)
-		* WEP104 (00-0f-ac:5)
-		* TKIP (00-0f-ac:2)
-		* CCMP-128 (00-0f-ac:4)
-	Available Antennas: TX 0 RX 0
-	Supported interface modes:
-		 * managed
-		 * AP
-	Band 1:
-		Bitrates (non-HT):
-			* 1.0 Mbps
-			* 2.0 Mbps
-			* 5.5 Mbps
-			* 11.0 Mbps
-			* 6.0 Mbps
-			* 9.0 Mbps
-			* 12.0 Mbps
-			* 18.0 Mbps
-			* 24.0 Mbps
-			* 36.0 Mbps
-			* 48.0 Mbps
-			* 54.0 Mbps
-		Frequencies:
-			* 2412 MHz [1] (20.0 dBm)
-			* 2417 MHz [2] (20.0 dBm)
-			* 2422 MHz [3] (20.0 dBm)
-			* 2427 MHz [4] (20.0 dBm)
-			* 2432 MHz [5] (20.0 dBm)
-			* 2437 MHz [6] (20.0 dBm)
-			* 2442 MHz [7] (20.0 dBm)
-			* 2447 MHz [8] (20.0 dBm)
-			* 2452 MHz [9] (20.0 dBm)
-			* 2457 MHz [10] (20.0 dBm)
-			* 2462 MHz [11] (20.0 dBm)
-			* 2467 MHz [12] (20.0 dBm) (no IR)
-			* 2472 MHz [13] (20.0 dBm) (no IR)
-			* 2484 MHz [14] (20.0 dBm) (no IR)
-	Supported commands:
-		 * set_interface
-		 * new_key
-		 * start_ap
-		 * set_wiphy_netns
-		 * set_channel
-		 * connect
-		 * disconnect
-	software interface modes (can always be added):
-	interface combinations are not supported
-	Device supports scan flush.
-	max # scan plans: 1
-	max scan plan interval: -1
-	max scan plan iterations: 0
-	Supported extended features:
-```
-
-You can see the supported operating modes, supported ciphers, channels, bitrates, and supported commands in the output.
-
-The "managed mode" in the Supported interface modes is identical to station mode.
+Each initial interface has its own wiphy. Use `iw phy vw_phy0 info` to
+inspect its interface modes, ciphers, channels, commands and optional
+capabilities. The `managed` interface type is a station.
 
 ### Creating Network Namespaces
-Next, create three network namespaces using the following commands:
+
+Check the initial radio names in the control file. The numerical wiphy
+index assigned by cfg80211 can differ from the suffix in `vw_phy0`.
+Move each wiphy with its interfaces to a separate namespace.
+
 ```shell
+$ sudo cat /sys/kernel/debug/vwifi/control
 $ sudo ip netns add ns0
 $ sudo ip netns add ns1
 $ sudo ip netns add ns2
-````
-
-Find the `wiphy` name for the three interfaces.
-The index number for the `wiphy` name postfix might be different each time.
-Please use the following command for the ease of memorizing different index number everytime.
-```shell
-$ vw0_phy=$(sudo iw dev vw0 info | grep wiphy | awk '{print $2}')
-$ vw0_phy=$(sudo iw list | grep "wiphy index: $vw0_phy" -B 1 | grep Wiphy | awk '{print $2}')
-$ vw1_phy=$(sudo iw dev vw1 info | grep wiphy | awk '{print $2}')
-$ vw1_phy=$(sudo iw list | grep "wiphy index: $vw1_phy" -B 1 | grep Wiphy | awk '{print $2}')
-$ vw2_phy=$(sudo iw dev vw2 info | grep wiphy | awk '{print $2}')
-$ vw2_phy=$(sudo iw list | grep "wiphy index: $vw2_phy" -B 1 | grep Wiphy | awk '{print $2}')
-```
-
-Check whether the name of each `wiphy` is the same as the name listing under the command `sudo iw list`
-```shell
-$ echo $vw0_phy
-vw_phy0
-$ echo $vw1_phy
-vw_phy1
-$ echo $vw2_phy
-vw_phy2
-```
-
-Assign the three interfaces to separate network namespaces.
-Please note that the `wiphy` is placed within the network namespace, and the interface associated with that wiphy will be contained within it.
-```shell
 $ sudo iw phy vw_phy0 set netns name ns0
 $ sudo iw phy vw_phy1 set netns name ns1
 $ sudo iw phy vw_phy2 set netns name ns2
@@ -267,7 +220,7 @@ $ sudo iw phy vw_phy2 set netns name ns2
 
 ### Assigning IP Addresses to Each Interface
 
-Now, assign an IP address to both interfaces using the following commands:
+Assign addresses to the AP and both stations.
 ```shell
 $ sudo ip netns exec ns0 ip addr add 10.0.0.1/24 dev vw0
 $ sudo ip netns exec ns1 ip addr add 10.0.0.2/24 dev vw1
@@ -399,33 +352,16 @@ rtt min/avg/max/mdev = 0.054/0.141/0.342/0.117 ms
 ### IBSS mode
 
 #### Creating Network Namespaces
-Create three network namespaces using the following commands:
+
+Use the remaining two radios from the `station=5` example.
+
 ```shell
 $ sudo ip netns add ns3
 $ sudo ip netns add ns4
-```
-Find the `wiphy` name for the two interfaces.
-The index number for the `wiphy` name postfix might be different each time.
-Please use the following command for the ease of memorizing different index number everytime.
-```shell
-$ vw3_phy=$(sudo iw dev vw3 info | grep wiphy | awk '{print $2}')
-$ vw3_phy=$(sudo iw list | grep "wiphy index: $vw3_phy" -B 1 | grep Wiphy | awk '{print $2}')
-$ vw4_phy=$(sudo iw dev vw4 info | grep wiphy | awk '{print $2}')
-$ vw4_phy=$(sudo iw list | grep "wiphy index: $vw4_phy" -B 1 | grep Wiphy | awk '{print $2}')
-```
-Check whether the name of each `wiphy` is the same as the name listing under the command `sudo iw list`
-```shell
-$ echo $vw3_phy
-vw_phy3
-$ echo $vw4_phy
-vw_phy4
-```
-Assign the two interfaces to separate network namespaces.
-Please note that the `wiphy` is placed within the network namespace, and the interface associated with that wiphy will be contained within it.
-```shell
 $ sudo iw phy vw_phy3 set netns name ns3
 $ sudo iw phy vw_phy4 set netns name ns4
 ```
+
 #### Assigning IP Addresses to Each Interface
 
 Now, assign an IP address to both interfaces using the following commands:
@@ -843,8 +779,9 @@ $ sudo apt install wavemon
 
 ## License
 
-`vwifi` is released under the MIT license. Use of this source code is governed
-by a MIT-style license that can be found in the LICENSE file.
+Upstream vwifi and this fork's additions, including the FullMAC tests,
+are available under the [MIT license](LICENSE). The kernel module retains
+upstream's `Dual MIT/GPL` declaration.
 
 ## Reference
 
