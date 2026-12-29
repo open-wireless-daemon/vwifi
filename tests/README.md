@@ -44,6 +44,11 @@ The [ad-hoc tests](adhoc.py) check that two OWD interfaces join the same
 HT20 IBSS, report one another as connected peers, and notice a departure.
 They run with both an open network and a passphrase.
 
+The [P2P tests](p2p.py) create a management-only P2P Device alongside
+the station and exercise a separate group client or group owner. OWD
+discovers a listening wpa_supplicant through an active scan. The scan
+visits the requested channels within a single 100 ms window.
+
 The guest has no external network interface. It enables AF_ALG for OWD on
 kernels that restrict it by default.
 
@@ -111,7 +116,7 @@ and check that every wiphy name becomes available again.
 The optional `add` arguments take comma-separated names from OWD's
 `hw.conf`. They only remove capabilities from the new radio.
 
-- `iftype_disable` accepts `station`, `ap`, `adhoc`, `p2p_client`, `p2p_go`
+- `iftype_disable` accepts `station`, `ap`, `adhoc`, `p2p_device`, `p2p_client`, `p2p_go`
   and `mesh_point`. Disabling an unsupported mode has no effect. The
   initial interface uses the first remaining mode in the order station,
   AP, ad hoc. At least one of these must remain enabled.

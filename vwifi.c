@@ -107,6 +107,7 @@ struct vwifi_mgmt {
     struct vwifi_vif *vif;
     struct wireless_dev *wdev;
     u32 rx_stypes, mcast_stypes;
+    const struct cfg80211_scan_request *scan;
     bool running;
 
     struct timer_list timer;
@@ -1067,10 +1068,60 @@ static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
                                const u8 *buf,
                                size_t len);
 
-static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
-                               const struct vwifi_mgmt_frame *tx)
+/* The simulated scan visits every requested frequency within one scan
+ * timeout. Responses must arrive before scan_done on a probed channel.
+ */
+static bool vwifi_can_probe(struct ieee80211_channel *chan)
 {
-    const struct ieee80211_mgmt *hdr = (const void *) tx->buf;
+    return !(chan->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_IR |
+                            IEEE80211_CHAN_RADAR));
+}
+
+static struct ieee80211_channel *vwifi_probe_channel(
+    const struct cfg80211_scan_request *req,
+    u32 freq,
+    const u8 *bssid)
+{
+    int i;
+
+    if (is_valid_ether_addr(req->bssid) && !ether_addr_equal(req->bssid, bssid))
+        return NULL;
+
+    for (i = 0; i < req->n_channels; i++) {
+        struct ieee80211_channel *chan = req->channels[i];
+
+        if (chan->center_freq == freq && vwifi_can_probe(chan))
+            return chan;
+    }
+    return NULL;
+}
+
+static void vwifi_probe_response(struct wiphy *wiphy,
+                                 struct ieee80211_channel *chan,
+                                 int dbm,
+                                 struct ieee80211_mgmt *hdr,
+                                 size_t len)
+{
+    struct cfg80211_inform_bss data = {
+        .chan = chan,
+        .signal = DBM_TO_MBM(dbm),
+        .boottime_ns = ktime_get_boottime_ns(),
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
+        .scan_width = NL80211_BSS_CHAN_WIDTH_20,
+#endif
+    };
+    struct cfg80211_bss *bss;
+
+    if (len < offsetof(struct ieee80211_mgmt, u.probe_resp.variable))
+        return;
+    bss = cfg80211_inform_bss_frame_data(wiphy, &data, hdr, len, GFP_ATOMIC);
+    cfg80211_put_bss(wiphy, bss);
+}
+
+static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
+                               struct vwifi_mgmt_frame *tx)
+{
+    struct ieee80211_mgmt *hdr = (void *) tx->buf;
     bool multicast = is_multicast_ether_addr(hdr->da);
     u16 stype = le16_to_cpu(hdr->frame_control) & IEEE80211_FCTL_STYPE;
     struct vwifi_mgmt *dst;
@@ -1078,13 +1129,18 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
 
     list_for_each_entry (dst, &src->vif->group->mgmt, list) {
         struct ieee80211_channel *chan;
+        bool scan_resp;
         int dbm;
 
         if (!dst->running || src->wdev->wiphy == dst->wdev->wiphy)
             continue;
         if (!multicast && !ether_addr_equal(hdr->da, wdev_address(dst->wdev)))
             continue;
-        chan = vwifi_mgmt_channel(dst);
+        scan_resp =
+            dst->scan && !multicast && stype == IEEE80211_STYPE_PROBE_RESP;
+        chan = scan_resp ? vwifi_probe_channel(dst->scan, tx->chan->center_freq,
+                                               hdr->bssid)
+                         : vwifi_mgmt_channel(dst);
         if (!chan || chan->center_freq != tx->chan->center_freq ||
             vwifi_mgmt_blocked(src->vif, dst->vif, tx->buf, tx->len))
             continue;
@@ -1092,14 +1148,16 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
         /* A radio ACKs addressed frames independently of userspace watches. */
         if (!multicast && !vwifi_blocked(dst->vif, src->vif))
             ack = true;
+        dbm = dst->vif->ap_enabled ? vwifi_signal(src->vif, dst->vif)
+                                   : vwifi_signal(dst->vif, src->vif);
+        if (scan_resp)
+            vwifi_probe_response(dst->wdev->wiphy, chan, dbm, hdr, tx->len);
         if (!(dst->rx_stypes & BIT(stype >> 4)))
             continue;
         if (multicast && stype == IEEE80211_STYPE_ACTION &&
             !(dst->mcast_stypes & BIT(stype >> 4)))
             continue;
 
-        dbm = dst->vif->ap_enabled ? vwifi_signal(src->vif, dst->vif)
-                                   : vwifi_signal(dst->vif, src->vif);
         cfg80211_rx_mgmt(dst->wdev, chan->center_freq, dbm, tx->buf, tx->len,
                          0);
     }
@@ -1792,13 +1850,81 @@ static struct net_device_ops vwifi_ndev_ops = {
     .ndo_get_stats = vwifi_ndo_get_stats,
 };
 
+/* P2P devices in listen mode answer these through mgmt_tx. Include the
+ * scanner's WSC and P2P elements verbatim and advertise only OFDM rates.
+ */
+static void vwifi_p2p_scan_start(struct vwifi_vif *vif)
+{
+    static const u8 rates[] = {
+        WLAN_EID_SUPP_RATES, 8, 12, 18, 24, 36, 48, 72, 96, 108};
+    const struct cfg80211_scan_request *req = vif->scan_request;
+    struct vwifi_mgmt *mgmt = &vif->mgmt;
+    struct vwifi_mgmt_frame *tx;
+    struct ieee80211_mgmt *hdr;
+    size_t len;
+    int i, j;
+
+    if (!req->n_ssids)
+        return;
+
+    len = DOT11_MGMT_HDR_LEN + 2 + IEEE80211_MAX_SSID_LEN + sizeof(rates) +
+          req->ie_len;
+    tx = kzalloc(struct_size(tx, buf, len), GFP_KERNEL);
+    if (!tx)
+        return;
+    hdr = (void *) tx->buf;
+    hdr->frame_control = cpu_to_le16(IEEE80211_STYPE_PROBE_REQ);
+    eth_broadcast_addr(hdr->da);
+    ether_addr_copy(hdr->sa, wdev_address(req->wdev));
+    eth_broadcast_addr(hdr->bssid);
+
+    for (i = 0; i < req->n_ssids; i++) {
+        const struct cfg80211_ssid *ssid = &req->ssids[i];
+        u8 *pos = tx->buf + DOT11_MGMT_HDR_LEN;
+
+        *pos++ = WLAN_EID_SSID;
+        *pos++ = ssid->ssid_len;
+        memcpy(pos, ssid->ssid, ssid->ssid_len);
+        pos += ssid->ssid_len;
+        memcpy(pos, rates, sizeof(rates));
+        pos += sizeof(rates);
+        if (req->ie_len)
+            memcpy(pos, req->ie, req->ie_len);
+        tx->len = pos - tx->buf + req->ie_len;
+
+        for (j = 0; j < req->n_channels; j++) {
+            tx->chan = req->channels[j];
+            if (!vwifi_can_probe(tx->chan))
+                continue;
+            spin_lock_bh(&vif_list_lock);
+            if (mgmt->running) {
+                mgmt->scan = req;
+                vwifi_mgmt_deliver(mgmt, tx);
+            }
+            spin_unlock_bh(&vif_list_lock);
+        }
+    }
+    kfree(tx);
+}
+
+/* Serialize completion with responses arriving from another radio's timer. */
+static void vwifi_p2p_scan_stop(struct vwifi_vif *vif)
+{
+    spin_lock_bh(&vif_list_lock);
+    vif->mgmt.scan = NULL;
+    spin_unlock_bh(&vif_list_lock);
+}
+
 static void vwifi_scan_timeout_work(struct work_struct *w)
 {
     struct vwifi_vif *vif = container_of(w, struct vwifi_vif, ws_scan_timeout);
     struct cfg80211_scan_info info = {};
 
     inform_bss(vif);
-    ibss_inform_bss(vif);
+    if (vif->wdev.iftype == NL80211_IFTYPE_P2P_DEVICE)
+        vwifi_p2p_scan_stop(vif);
+    else
+        ibss_inform_bss(vif);
 
     mutex_lock(&vif->lock);
     cfg80211_scan_done(vif->scan_request, &info);
@@ -1831,6 +1957,8 @@ static void vwifi_scan_routine(struct work_struct *w)
 
     spin_unlock_irqrestore(&vwifi_virtio_lock, flags);
 
+    if (vif->wdev.iftype == NL80211_IFTYPE_P2P_DEVICE)
+        vwifi_p2p_scan_start(vif);
     mod_timer(&vif->scan_timeout, jiffies + msecs_to_jiffies(SCAN_TIMEOUT_MS));
 }
 
@@ -2904,9 +3032,15 @@ static void vwifi_abort_scan(struct vwifi_vif *vif)
 #endif
     cancel_work_sync(&vif->ws_scan_timeout);
     if (vif->scan_request) {
+        vwifi_p2p_scan_stop(vif);
         cfg80211_scan_done(vif->scan_request, &info);
         vif->scan_request = NULL;
     }
+}
+
+static void vwifi_cfg_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev)
+{
+    vwifi_abort_scan(wdev_get_vwifi_vif(wdev));
 }
 
 static void vwifi_delete_interface(struct vwifi_vif *vif)
@@ -3120,6 +3254,7 @@ static struct cfg80211_ops vwifi_cfg_ops = {
     .stop_p2p_device = vwifi_stop_p2p_device,
     .change_virtual_intf = vwifi_change_iface,
     .scan = vwifi_scan,
+    .abort_scan = vwifi_cfg_abort_scan,
     .mgmt_tx = vwifi_mgmt_tx,
     .mgmt_tx_cancel_wait = vwifi_mgmt_tx_cancel_wait,
     .update_mgmt_frame_registrations = vwifi_update_mgmt_frame_registrations,

@@ -34,6 +34,7 @@ let
     nodes.machine = {
       boot.kernelPackages = pkgs.linuxPackagesFor kernel;
       environment.etc."vwifi.ko".source = "${module}/vwifi.ko";
+      environment.etc."p2p.conf".source = owdSrc + "/autotests/testP2P/rad1-p2p.conf";
       boot.kernelModules = [ "af_alg" "algif_hash" "algif_skcipher" "algif_aead" ];
       hardware.firmware = [ pkgs.wireless-regdb ];
       networking.useDHCP = false;
@@ -45,6 +46,10 @@ let
         vlans = lib.mkForce [];
       };
       environment.systemPackages = [ owd peers pkgs.iw ];
+      environment.etc."p2p-python".source = pkgs.writeShellScript "p2p-python" ''
+        export PYTHONPATH=${pkgs.python312Packages.dbus-python}/${pkgs.python312.sitePackages}
+        exec ${pkgs.python312}/bin/python3 "$@"
+      '';
       services.dbus.packages = [ owd ];
       systemd.services.owd = {
         serviceConfig = {
@@ -62,6 +67,7 @@ let
       ./owd.py
       ./namespaces.py
       ./adhoc.py
+      ./p2p.py
       ./mgmt.py
     ];
   };
