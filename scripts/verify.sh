@@ -265,13 +265,13 @@ if [ $final_ret -eq 0 ]; then
         final_ret=10
     fi
 
-    # TestAP performs station dump
+    # Compare only the associated netdevs. A supplicant may also create
+    # a P2P Device with its own address in each namespace.
     sudo ip netns exec ns0 iw dev vw0 station dump > station_dump_result.log
     for num in {1..2}; do
-        cat station_dump_result.log | grep -o -E '([[:xdigit:]]{1,2}:){5}[[:xdigit:]]{1,2}'| sed -n "${num}p" > dump_ssid.log
-        sudo ip netns exec "ns${num}" iw dev | grep -o -E '([[:xdigit:]]{1,2}:){5}[[:xdigit:]]{1,2}' > station_ssid.log
-        DIFF=$(diff dump_ssid.log station_ssid.log)
-        if [ "$DIFF" != "" ]; then
+        addr=$(sudo ip netns exec "ns${num}" iw dev "vw${num}" info |
+            awk '$1 == "addr" {print $2}')
+        if [ -z "$addr" ] || ! grep -Fq "Station $addr " station_dump_result.log; then
             final_ret=11
             break
         fi
@@ -290,7 +290,7 @@ if [ $final_ret -eq 0 ]; then
     sudo ip netns del ns3
     sudo ip netns del ns4
     sudo ip netns del ns5
-    rm scan_result.log scan_bssid.log connected.log device.log rssi.txt station_dump_result.log dump_ssid.log station_ssid.log
+    rm scan_result.log scan_bssid.log connected.log device.log rssi.txt station_dump_result.log
     echo "==== Test PASSED ===="
     exit 0
 fi
