@@ -1207,7 +1207,7 @@ static struct ieee80211_channel *vwifi_mgmt_dwell(struct vwifi_mgmt *mgmt)
     if (mgmt->roc_chan)
         return mgmt->roc_chan;
     list_for_each_entry (tx, &mgmt->tx_queue, list) {
-        if (tx->wait)
+        if (tx->sent)
             return tx->chan;
     }
     return NULL;
@@ -1367,7 +1367,17 @@ static void vwifi_mgmt_end_wait(struct vwifi_mgmt *mgmt,
                                 struct vwifi_mgmt_frame *tx)
 {
     cfg80211_tx_mgmt_expired(mgmt->wdev, tx->cookie, tx->chan, GFP_ATOMIC);
-    tx->wait = 0;
+}
+
+static void vwifi_mgmt_cancel_tx(struct vwifi_mgmt *mgmt,
+                                 struct vwifi_mgmt_frame *tx)
+{
+    if (!tx->sent && !tx->no_ack)
+        cfg80211_mgmt_tx_status(mgmt->wdev, tx->cookie, tx->buf, tx->len, false,
+                                GFP_ATOMIC);
+    if (tx->wait)
+        vwifi_mgmt_end_wait(mgmt, tx);
+    vwifi_mgmt_free_tx(mgmt, tx);
 }
 
 /* Start ROC and transmit asynchronously so the request can return its cookie
@@ -1377,6 +1387,7 @@ static void vwifi_mgmt_timer(struct timer_list *timer)
 {
     struct vwifi_mgmt *mgmt = container_of(timer, struct vwifi_mgmt, timer);
     struct vwifi_mgmt_frame *tx, *tmp;
+    struct ieee80211_channel *dwell;
     unsigned long now;
 
     spin_lock(&vif_list_lock);
@@ -1395,19 +1406,32 @@ static void vwifi_mgmt_timer(struct timer_list *timer)
     if (mgmt->roc_chan)
         timer_reduce(timer, mgmt->roc_due);
 
+    /* Keep response waits at the head of the queue. Frames on the same
+     * channel can share a wait. A channel change must wait for the last
+     * cookie to expire or be canceled before transmitting in order.
+     */
+    dwell = mgmt->roc_chan;
     list_for_each_entry_safe (tx, tmp, &mgmt->tx_queue, list) {
         if (time_before(now, tx->due)) {
             timer_reduce(timer, tx->due);
+            if (!tx->sent)
+                break;
+            dwell = tx->chan;
             continue;
         }
         if (!tx->sent) {
-            bool ack = vwifi_mgmt_deliver(mgmt, tx);
+            bool ack;
+
+            if (dwell && dwell != tx->chan)
+                break;
+            ack = vwifi_mgmt_deliver(mgmt, tx);
 
             if (!tx->no_ack)
                 cfg80211_mgmt_tx_status(mgmt->wdev, tx->cookie, tx->buf,
                                         tx->len, ack, GFP_ATOMIC);
             tx->sent = true;
             if (tx->wait) {
+                dwell = tx->chan;
                 tx->due = now + msecs_to_jiffies(tx->wait);
                 timer_reduce(timer, tx->due);
                 continue;
@@ -1452,14 +1476,8 @@ static void vwifi_mgmt_stop(struct vwifi_mgmt *mgmt)
     mgmt->running = false;
     if (mgmt->roc_chan)
         vwifi_roc_expired(mgmt);
-    list_for_each_entry_safe (tx, tmp, &mgmt->tx_queue, list) {
-        if (!tx->sent && !tx->no_ack)
-            cfg80211_mgmt_tx_status(mgmt->wdev, tx->cookie, tx->buf, tx->len,
-                                    false, GFP_ATOMIC);
-        if (tx->wait)
-            vwifi_mgmt_end_wait(mgmt, tx);
-        vwifi_mgmt_free_tx(mgmt, tx);
-    }
+    list_for_each_entry_safe (tx, tmp, &mgmt->tx_queue, list)
+        vwifi_mgmt_cancel_tx(mgmt, tx);
     spin_unlock_bh(&vif_list_lock);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 84)
     timer_delete_sync(&mgmt->timer);
@@ -1532,6 +1550,8 @@ static int vwifi_cancel_remain_on_channel(struct wiphy *wiphy,
     spin_lock_bh(&vif_list_lock);
     if (mgmt->roc_chan && mgmt->roc_cookie == cookie) {
         vwifi_roc_expired(mgmt);
+        if (mgmt->pending)
+            timer_reduce(&mgmt->timer, jiffies + 1);
         ret = 0;
     }
     spin_unlock_bh(&vif_list_lock);
@@ -1549,7 +1569,7 @@ static int vwifi_mgmt_tx(struct wiphy *wiphy,
 {
     const struct ieee80211_mgmt *hdr = (const void *) params->buf;
     struct vwifi_mgmt *mgmt = vwifi_wdev_mgmt(wdev);
-    struct ieee80211_channel *chan, *dwell;
+    struct ieee80211_channel *chan;
     struct vwifi_mgmt_frame *tx;
     int ret = 0;
 
@@ -1568,15 +1588,13 @@ static int vwifi_mgmt_tx(struct wiphy *wiphy,
     memcpy(tx->buf, params->buf, tx->len);
 
     spin_lock_bh(&vif_list_lock);
-    dwell = vwifi_mgmt_dwell(mgmt);
     chan = params->chan ?: vwifi_mgmt_channel(mgmt);
     if (!mgmt->running)
         ret = -ENETDOWN;
     else if (!chan || (params->chan && !params->offchan &&
                        chan != vwifi_mgmt_channel(mgmt)))
         ret = -EINVAL;
-    else if (mgmt->pending >= VWIFI_MGMT_MAX_PENDING ||
-             (dwell && chan != dwell))
+    else if (mgmt->pending >= VWIFI_MGMT_MAX_PENDING)
         ret = -EBUSY;
     else {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
@@ -1610,9 +1628,9 @@ static int vwifi_mgmt_tx_cancel_wait(struct wiphy *wiphy,
     list_for_each_entry (tx, &mgmt->tx_queue, list) {
         if (tx->cookie != cookie || !tx->wait)
             continue;
-        vwifi_mgmt_end_wait(mgmt, tx);
-        if (tx->sent)
-            vwifi_mgmt_free_tx(mgmt, tx);
+        vwifi_mgmt_cancel_tx(mgmt, tx);
+        if (mgmt->pending)
+            timer_reduce(&mgmt->timer, jiffies + 1);
         ret = 0;
         break;
     }

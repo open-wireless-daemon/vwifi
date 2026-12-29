@@ -67,8 +67,27 @@ EOF""")
         machine.succeed(f"{send_action} freq=2462 wait_time=150 action=040902000001ccdd | grep OK")
         wait("journalctl -u mgmt-tx | grep 'MGMT-TX-STATUS freq=2462 .*result=NO_ACK'")
         machine.succeed("systemctl stop mgmt-tx mgmt-events", "rmmod vwifi")
+
+    with subtest("Queue an Action frame during a response wait on another channel"):
+        machine.succeed("insmod /etc/vwifi.ko station=2", "ip link set vw1 up",
+                        "systemd-run --unit=mgmt-queue wpa_supplicant -d -Dnl80211 "
+                        "-i vw0 -C /run/wpa_supplicant")
+        wait("wpa_cli -i vw0 ping | grep PONG")
+        rx_mac = machine.succeed("cat /sys/class/net/vw1/address").strip()
+        send_action = f"wpa_cli -i vw0 raw MGMT_TX {rx_mac} ff:ff:ff:ff:ff:ff"
+        # As in P2P negotiation the peer only starts listening after the
+        # second frame has been queued. Only the second frame can be ACKed.
+        machine.succeed(f"{send_action} freq=2462 wait_time=1000 action=040902000001eeff | grep OK",
+                        f"{send_action} freq=2437 wait_time=150 action=0409020000010011 | grep OK",
+                        "iw dev vw1 roc start 2437 5000")
+        wait("journalctl -u mgmt-queue | grep 'MGMT-TX-STATUS freq=2437 .*result=SUCCESS'")
+        events = machine.succeed("journalctl -u mgmt-queue -o cat")
+        assert (events.index("Send action frame: freq=2437") <
+                events.index("TX frame wait expired for cookie") <
+                events.index("MGMT-TX-STATUS freq=2437")), events
+        machine.succeed("systemctl stop mgmt-queue", "rmmod vwifi")
         machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
 except Exception:
     print(machine.execute("journalctl -b -u owd -u btm0 -u btm2 -u mgmt-events "
-                          "-u mgmt-tx -u mgmt-rx --no-pager; iw dev; dmesg | tail -60")[1])
+                          "-u mgmt-tx -u mgmt-rx -u mgmt-queue --no-pager; iw dev; dmesg | tail -60")[1])
     raise

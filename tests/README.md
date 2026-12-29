@@ -60,8 +60,9 @@ The [management tests](mgmt.py) send a BSS Transition Management Request
 from hostapd to OWD, then verify the reassociation. They also check
 off-channel Action frame delivery, transmit status, remain-on-channel
 expiry and cancellation. Each interface can listen on one temporary
-channel for up to five seconds. Management frames stay within the
-creating namespace's group.
+channel for up to five seconds. A frame queued for another channel waits
+until the current response wait or remain-on-channel ends. Management
+frames stay within the creating namespace's group.
 
 The [radio measurement tests](measurement.py) check an ANQP exchange
 with a Hotspot 2.0 AP before association. Once connected to a second
