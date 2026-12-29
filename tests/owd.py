@@ -125,6 +125,13 @@ vht_oper_centr_freq_seg0_idx=42""")
             connected(2, ap2, 5180)
             control(f"filter {link} 0 0")
 
+    with subtest("Lost reassociation frames leave the old link intact"):
+        control("mgmt_filter vw_phy1 vw_phy0 20 1")
+        control("mgmt_filter vw_phy0 vw_phy1 30 1")
+        for _ in range(2):
+            machine.fail(f"echo 'roam vw_phy1 {ap0}' > {ctl}")
+            connected(2, ap2, 5180)
+
     with subtest("Firmware roam to the other band and reauthorize"):
         control(f"roam vw_phy1 {ap0} 250")
         wait("journalctl -u owd | grep 'new: fw-roaming'")
@@ -295,6 +302,19 @@ EOF""")
             machine.fail("iw dev vw1 station get 02:00:00:00:00:21")
             machine.succeed("iw dev vw0 link | grep 'Not connected'")
             control(f"filter {link} 0 0")
+
+    with subtest("Count each lost frame once during a local connection"):
+        # The exchange stops at the first lost frame. No rule for a later
+        # frame can be consumed until the next attempt reaches that step.
+        for rule in ("test-radio test-ap b0", "test-ap test-radio b0",
+                     "test-radio test-ap 00", "test-ap test-radio 10"):
+            control(f"mgmt_filter {rule} 1")
+        for _ in range(4):
+            machine.succeed("iw dev vw0 connect vwifi-hidden 2437")
+            machine.fail("iw dev vw1 station get 02:00:00:00:00:21")
+            machine.succeed("iw dev vw0 link | grep 'Not connected'")
+        # A body match requires a real frame. It must not block the retry.
+        control("mgmt_filter test-radio test-ap b0 -1 0000")
 
     with subtest("An EtherType-specific drop allows association"):
         control("filter test-ap test-radio 0x0800 -1")

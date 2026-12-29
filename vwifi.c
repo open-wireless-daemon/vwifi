@@ -849,9 +849,7 @@ static int vwifi_frame_delay(struct vwifi_vif *src,
                              struct vwifi_vif *dst,
                              __be16 proto);
 
-/* For simulated exchanges without frame bytes, only a wildcard Ethernet
- * drop makes the transmitter inaudible.
- */
+/* A wildcard Ethernet drop makes the transmitter inaudible. */
 static bool vwifi_blocked(struct vwifi_vif *src, struct vwifi_vif *dst)
 {
     return vwifi_frame_delay(src, dst, 0) < 0;
@@ -1744,6 +1742,41 @@ static void vwifi_purge_mgmt_filters(struct vwifi_group *group,
     }
 }
 
+/* The local SME models only the first frame control byte. Do not invent
+ * frame contents for rules which match a header or body beyond it.
+ */
+static bool vwifi_sme_blocked(struct vwifi_vif *src,
+                              struct vwifi_vif *dst,
+                              u8 subtype)
+{
+    return vwifi_mgmt_blocked(src, dst, &subtype, sizeof(subtype));
+}
+
+static bool vwifi_auth_blocked(struct vwifi_vif *sta, struct vwifi_vif *ap)
+{
+    return vwifi_sme_blocked(sta, ap, IEEE80211_STYPE_AUTH) ||
+           vwifi_sme_blocked(ap, sta, IEEE80211_STYPE_AUTH);
+}
+
+static bool vwifi_assoc_req_blocked(struct vwifi_vif *sta, struct vwifi_vif *ap)
+{
+    bool reassoc = sta->ap || sta->pending_reassoc;
+
+    return vwifi_sme_blocked(
+        sta, ap,
+        reassoc ? IEEE80211_STYPE_REASSOC_REQ : IEEE80211_STYPE_ASSOC_REQ);
+}
+
+static bool vwifi_assoc_resp_blocked(struct vwifi_vif *sta,
+                                     struct vwifi_vif *ap)
+{
+    bool reassoc = sta->ap || sta->pending_reassoc;
+
+    return vwifi_sme_blocked(
+        ap, sta,
+        reassoc ? IEEE80211_STYPE_REASSOC_RESP : IEEE80211_STYPE_ASSOC_RESP);
+}
+
 static void vwifi_flush_frames(struct vwifi_vif *vif)
 {
     struct vwifi_frame *frame, *tmp;
@@ -2297,10 +2330,11 @@ static void vwifi_fail_connect(struct vwifi_vif *sta, int status)
     /* Forward an AP rejection verbatim. In particular, OWE may retry with
      * another group after an unsupported-group rejection.
      */
-    cfg80211_connect_bss(
-        sta->ndev, sta->pending_ap->bssid, NULL, sta->assoc_ie,
-        sta->assoc_ie_len, NULL, 0, status, GFP_ATOMIC,
-        sta->pending_owe ? NL80211_TIMEOUT_ASSOC : NL80211_TIMEOUT_AUTH);
+    cfg80211_connect_bss(sta->ndev, sta->pending_ap->bssid, NULL, sta->assoc_ie,
+                         sta->assoc_ie_len, NULL, 0, status, GFP_ATOMIC,
+                         sta->sae_state != VWIFI_SAE_NONE
+                             ? NL80211_TIMEOUT_AUTH
+                             : NL80211_TIMEOUT_ASSOC);
     vwifi_cancel_pending(sta);
 }
 
@@ -2348,6 +2382,7 @@ static void vwifi_associate(struct vwifi_vif *sta,
 
 static void vwifi_finish_connect(struct vwifi_vif *sta,
                                  struct vwifi_vif *ap,
+                                 u16 status,
                                  const u8 *resp_ie,
                                  size_t len)
 {
@@ -2358,8 +2393,14 @@ static void vwifi_finish_connect(struct vwifi_vif *sta,
      * channel if this AP completed a switch while userspace replied.
      */
     if (bss->channel->center_freq != ap->chandef.chan->center_freq ||
-        vwifi_blocked(sta, ap) || vwifi_blocked(ap, sta)) {
+        vwifi_blocked(sta, ap) || vwifi_blocked(ap, sta) ||
+        (!sta->pending_owe && vwifi_assoc_req_blocked(sta, ap)) ||
+        vwifi_assoc_resp_blocked(sta, ap)) {
         vwifi_fail_connect(sta, -1);
+        return;
+    }
+    if (status || (sta->pending_owe && !len)) {
+        vwifi_fail_connect(sta, status ?: WLAN_STATUS_INVALID_IE);
         return;
     }
 
@@ -2415,12 +2456,7 @@ static int vwifi_update_owe_info(struct wiphy *wiphy,
         if (!sta->pending_owe ||
             !ether_addr_equal(info->peer, sta->ndev->dev_addr))
             continue;
-        if (info->status)
-            vwifi_fail_connect(sta, info->status);
-        else if (!info->ie_len)
-            vwifi_fail_connect(sta, WLAN_STATUS_INVALID_IE);
-        else
-            vwifi_finish_connect(sta, ap, info->ie, info->ie_len);
+        vwifi_finish_connect(sta, ap, info->status, info->ie, info->ie_len);
         ret = 0;
         break;
     }
@@ -2497,7 +2533,9 @@ static int vwifi_external_auth(struct wiphy *wiphy,
     if (params->status) {
         vwifi_fail_connect(sta, params->status);
     } else if (sta->sae_state == (ap ? VWIFI_SAE_STA_OK : VWIFI_SAE_AP_OK)) {
-        vwifi_finish_connect(sta, sta->pending_ap, NULL, 0);
+        sta->sae_state = VWIFI_SAE_NONE;
+        vwifi_finish_connect(sta, sta->pending_ap, WLAN_STATUS_SUCCESS, NULL,
+                             0);
     } else {
         sta->sae_state = ap ? VWIFI_SAE_AP_OK : VWIFI_SAE_STA_OK;
     }
@@ -2570,6 +2608,28 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         goto out;
     }
 
+    /* SAE authentication uses real management frames. Its association
+     * follows external auth. For OWE, the request goes to hostapd now
+     * and its response arrives through update_owe_info.
+     */
+    if (!sae) {
+        bool lost_auth = vwifi_auth_blocked(sta, ap);
+
+        if (lost_auth || vwifi_assoc_req_blocked(sta, ap) ||
+            (!owe && vwifi_assoc_resp_blocked(sta, ap))) {
+            enum nl80211_timeout_reason reason =
+                lost_auth ? NL80211_TIMEOUT_AUTH : NL80211_TIMEOUT_ASSOC;
+
+            cfg80211_put_bss(sta->wdev.wiphy, bss);
+            if (sta->ap)
+                err = -ETIMEDOUT;
+            else
+                cfg80211_connect_timeout(sta->ndev, ap->bssid, NULL, 0,
+                                         GFP_ATOMIC, reason);
+            goto out;
+        }
+    }
+
     /* Once we accept the reassociation, leave the old AP without a
      * disconnect event. The new AP owns any pending exchange, so the
      * old AP can go away while userspace completes SAE or OWE.
@@ -2620,6 +2680,9 @@ static int vwifi_roam(struct vwifi_vif *sta, const u8 *bssid, int delay_ms)
         return -ENOENT;
     if (ap == sta->ap)
         return -EALREADY;
+    if (vwifi_auth_blocked(sta, ap) || vwifi_assoc_req_blocked(sta, ap) ||
+        vwifi_assoc_resp_blocked(sta, ap))
+        return -ETIMEDOUT;
 
     bss = vwifi_report_ap(sta, ap, true);
     if (!bss)

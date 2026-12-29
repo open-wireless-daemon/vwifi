@@ -23,6 +23,19 @@ EOF""")
         wait("iwctl station vw1 show")
         machine.succeed("iwctl station vw1 scan")
         wait("iwctl station vw1 get-networks | grep vwifi-owe")
+        with subtest("Lost Authentication and Association Requests stop OWE before hostapd"):
+            for subtype in ("b0", "00"):
+                control(f"mgmt_filter vw_phy1 vw_phy0 {subtype} 1")
+                status, output = machine.execute("timeout 10 iwctl station vw1 connect vwifi-owe")
+                assert status == 1, (status, output)
+                wait("iwctl station vw1 show | grep -E 'State +disconnected'")
+                machine.fail("journalctl -u owe-ap | grep 'nl80211: DH event - peer'")
+        with subtest("Lose the OWE rejection before it reaches the station"):
+            control("mgmt_filter vw_phy0 vw_phy1 10 1")
+            status, output = machine.execute("timeout 10 iwctl station vw1 connect vwifi-owe")
+            assert status == 1, (status, output)
+            wait("journalctl -u owe-ap | grep 'OWE: Update status 77, ie len 0'")
+            wait("iwctl station vw1 show | grep -E 'State +disconnected'")
         machine.succeed("timeout 20 iwctl station vw1 connect vwifi-owe")
         wait("journalctl -u owe-ap | grep 'OWE: Update status 77, ie len 0'")
         wait("journalctl -u owe-ap | grep -E 'OWE: Update status 0, ie len [1-9]'")
@@ -48,8 +61,8 @@ EOF""")
                 machine.succeed("iw dev vw1 link | grep 'Not connected'")
             finally:
                 machine.succeed("systemctl kill -s SIGCONT owe-ap")
-            # The third DH request was queued while hostapd was stopped.
-            wait("test $(journalctl -u owe-ap | grep -c 'nl80211: DH event - peer') -ge 3")
+            # The fourth DH request was queued while hostapd was stopped.
+            wait("test $(journalctl -u owe-ap | grep -c 'nl80211: DH event - peer') -ge 4")
             machine.succeed("systemctl reset-failed owe-pending")
     except Exception:
         print(machine.execute("journalctl -b -u owd -u owe-ap -u owe-pending; iw dev; dmesg | tail -40")[1])

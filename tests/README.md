@@ -160,7 +160,7 @@ and check that every wiphy name becomes available again.
 | `del PHY` | Remove the radio and its signal and frame rules. |
 | `signal STA_PHY AP_PHY DBM` | Set the signal for scans, station statistics and RSSI threshold events. Range is −127 through −1 dBm, default −50. |
 | `filter SRC_PHY DST_PHY ETHERTYPE DELAY_MS` | Set one directional rule per radio hop. Use `0x888e` for EAPOL or `0` for all frames. Exact matches take precedence. Use `-1` to drop, `1`–`60000` to delay, or `0` to clear. |
-| `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX]` | Drop matching management frames sent through nl80211. |
+| `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX]` | Drop matching management frames, including local connection exchanges. |
 | `roam STA_PHY TARGET_BSSID [DELAY_MS]` | Move a connected station to another active AP with the same SSID and privacy setting. Requires `fw_roam=1`. |
 | `disconnect STA_PHY REASON` | Simulate an AP disconnect with the given IEEE 802.11 reason code. |
 
@@ -215,9 +215,13 @@ and defaults to 24, the first byte after the management header.
 
 Use `-1` to drop indefinitely, a positive count to drop that many matching
 deliveries, or `0` to remove the same rule. The newest matching rule wins.
-An all-frame drop set with `filter` takes precedence. Management rules apply
-only to transmitted frames, so they do not suppress simulated scan results
-or local association events.
+An all-frame drop set with `filter` takes precedence. The local connection
+and roaming paths check Authentication (`b0` in each direction), Association
+Request and Response (`00` and `10`), and Reassociation Request and Response
+(`20` and `30`). A loss ends that attempt without consuming rules for later
+frames. Only the subtype byte is available for these simulated frames.
+SAE authentication uses real frames and supports matching the body too.
+Management rules do not suppress simulated scan results.
 
 To drop the first DPP Authentication Response in a worker's group, run
 
