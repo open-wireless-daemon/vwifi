@@ -1524,7 +1524,8 @@ static int vwifi_scan(struct wiphy *wiphy,
         return -EBUSY;
     }
 
-    if (vif->wdev.iftype == NL80211_IFTYPE_AP) {
+    /* hostapd checks for overlapping BSSes before starting an HT40 AP. */
+    if (vif->ap_enabled) {
         mutex_unlock(&vif->lock);
         return -EPERM;
     }
@@ -1590,7 +1591,8 @@ static int vwifi_disconnect(struct wiphy *wiphy,
         return -EINVAL;
     }
 
-    if (vif->wdev.iftype == NL80211_IFTYPE_AP) {
+    /* hostapd checks for overlapping BSSes before starting an HT40 AP. */
+    if (vif->ap_enabled) {
         mutex_unlock(&vif->lock);
         return -EPERM;
     }
@@ -2396,6 +2398,32 @@ struct vwifi_bands {
     struct ieee80211_rate rates_5ghz[ARRAY_SIZE(vwifi_supported_rates) - 4];
 };
 
+/* Match the four spatial streams reported by get_station(). Regulatory
+ * channel flags still determine where HT40 and VHT80 are usable.
+ */
+static const struct ieee80211_sta_ht_cap vwifi_ht_cap = {
+    .ht_supported = true,
+    .cap = IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_20 |
+           IEEE80211_HT_CAP_SGI_40,
+    .ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K,
+    .mcs =
+        {
+            .rx_mask = {0xff, 0xff, 0xff, 0xff},
+            .tx_params = IEEE80211_HT_MCS_TX_DEFINED,
+        },
+};
+
+static const struct ieee80211_sta_vht_cap vwifi_vht_cap = {
+    .vht_supported = true,
+    .cap = IEEE80211_VHT_CAP_SHORT_GI_80,
+    .vht_mcs =
+        {
+            /* MCS 0-9 for NSS 1-4, NSS 5-8 unsupported. */
+            .rx_mcs_map = cpu_to_le16(0xffaa),
+            .tx_mcs_map = cpu_to_le16(0xffaa),
+        },
+};
+
 static int __net_init vwifi_net_init(struct net *net)
 {
     struct vwifi_group *group = vwifi_group(net);
@@ -2508,6 +2536,10 @@ static int vwifi_add_radio(struct net *net, const char *name, const u8 *addr)
     /* The first four rates are CCK, only available on 2.4 GHz. */
     memcpy(bands->rates_5ghz, vwifi_supported_rates + 4,
            sizeof(bands->rates_5ghz));
+    bands->band_2ghz.ht_cap = vwifi_ht_cap;
+    bands->band_2ghz.ht_cap.cap |= IEEE80211_HT_CAP_DSSSCCK40;
+    bands->band_5ghz.ht_cap = vwifi_ht_cap;
+    bands->band_5ghz.vht_cap = vwifi_vht_cap;
     bands->band_2ghz.channels = bands->channels_2ghz;
     bands->band_2ghz.n_channels = ARRAY_SIZE(bands->channels_2ghz);
     bands->band_2ghz.bitrates = bands->rates_2ghz;

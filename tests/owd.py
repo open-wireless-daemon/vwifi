@@ -15,7 +15,8 @@ def wait(command: str) -> None:
     machine.wait_until_succeeds(command, timeout=timeout)
 
 
-def start_ap(index: int, channel: int, *, ssid: str = "vwifi-test", ieee80211w: int = 0) -> None:
+def start_ap(index: int, channel: int, *, ssid: str = "vwifi-test",
+             ieee80211w: int = 0, extra: str = "") -> None:
     name = f"ap{index}"
     machine.succeed(f"ip netns add {name}; iw phy vw_phy{index} set netns name {name}")
     machine.succeed(f"""cat >/tmp/{name}.conf <<EOF
@@ -30,6 +31,7 @@ wpa=2
 wpa_passphrase=test-passphrase
 wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
+{extra}
 EOF""")
     machine.succeed(f"systemd-run --unit={name} ip netns exec {name} "
                     f"/run/current-system/sw/bin/hostapd /tmp/{name}.conf")
@@ -63,10 +65,19 @@ try:
     with subtest("Set the station address and rank two BSSes"):
         machine.succeed(f"ip link set vw1 address {sta_mac}")
         machine.succeed("grep 00:76:77:31:00:00 /sys/class/ieee80211/vw_phy1/macaddress")
-        start_ap(0, 6)
-        start_ap(2, 36)
+        start_ap(0, 6, extra="ieee80211n=1")
+        start_ap(2, 36, extra="""ieee80211n=1
+ht_capab=[HT40+]
+ieee80211ac=1
+vht_oper_chwidth=1
+vht_oper_centr_freq_seg0_idx=42""")
         control("signal vw_phy1 vw_phy0 -75")
         control("signal vw_phy1 vw_phy2 -35")
+        machine.succeed("ip link set vw1 up")
+        ht = machine.succeed("iw dev vw1 scan freq 2437 flush")
+        assert "HT capabilities:" in ht and "VHT capabilities:" not in ht, ht
+        vht = machine.succeed("iw dev vw1 scan freq 5180 flush")
+        assert "VHT capabilities:" in vht and "VHT operation:" in vht, vht
 
     with subtest("Connect with WPA2-PSK to the second AP"):
         machine.succeed("systemctl start owd")
