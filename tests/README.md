@@ -227,7 +227,7 @@ and check that every wiphy name becomes available again.
 | `del PHY` | Remove the radio and its signal and frame rules. |
 | `signal STA_PHY AP_PHY DBM` | Set the signal for scans, station statistics and RSSI threshold events. Range is −127 through −1 dBm, default −50. |
 | `filter SRC_PHY DST_PHY ETHERTYPE DELAY_MS` | Set one directional rule per radio hop. Use `0x888e` for EAPOL or `0` for all frames. Exact matches take precedence. Use `-1` to drop, `1`–`60000` to delay, or `0` to clear. |
-| `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX]` | Drop matching management frames, including local connection exchanges. |
+| `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX] [action=ACTION]` | Match management frames, including local connection exchanges. The default action is `drop`. |
 | `roam STA_PHY TARGET_BSSID [DELAY_MS]` | Move a connected station to another active AP with the same SSID and privacy setting. Requires firmware roaming on the station radio. |
 | `disconnect STA_PHY REASON` | Simulate an AP disconnect with the given IEEE 802.11 reason code. |
 
@@ -287,7 +287,7 @@ EtherType-specific rules and positive delays only affect data frames.
 Frame delay uses a separate queue of up to 128 frames per group.
 Disconnecting a station discards its queued frames and preserves its rules.
 
-### Management frame drops
+### Management frame rules
 
 A management rule matches a directed delivery between two radios in one
 group. Quote the command so the shell passes literal `*` wildcards for either
@@ -296,8 +296,12 @@ for example `d0` for Action. Optionally match up to 32 bytes written in hex
 without separators. The decimal offset counts from the start of the frame
 and defaults to 24, the first byte after the management header.
 
-Use `-1` to drop indefinitely, a positive count to drop that many matching
-deliveries, or `0` to remove the same rule. The newest matching rule wins.
+Use `-1` to keep matching indefinitely, a positive count to act on that many
+matching deliveries, or `0` to remove the rule. The newest active matching
+rule wins. The source, destination, subtype, offset and bytes identify a
+rule. Writing it again replaces its action and count. Use `action=pass`
+to count deliveries while letting the frame through.
+
 An all-frame drop set with `filter` takes precedence. The local connection
 and roaming paths check Authentication (`b0` in each direction), Association
 Request and Response (`00` and `10`), and Reassociation Request and Response
@@ -311,3 +315,24 @@ To drop the first DPP Authentication Response in a worker's group, run
 ```sh
 echo 'mgmt_filter * * d0 1 24 0409506f9a1a0101' > /sys/kernel/debug/vwifi/control
 ```
+
+### Reading the control file
+
+Read the same file from the creating namespace to see one line per radio,
+signal override and rule, including radios moved to another namespace.
+Each `radio PHY MAC` line uses the permanent MAC. Other lines follow the
+write syntax, with EtherTypes in hex, explicit offsets for byte patterns
+and an explicit management action. Line order is unspecified.
+
+For example, observe one Neighbor Report Response from an AP to a station.
+
+```sh
+ctl=/sys/kernel/debug/vwifi/control
+echo 'mgmt_filter suite0 suite1 d0 1 0505 action=pass' > "$ctl"
+cat "$ctl"
+```
+
+After delivery the line reads `mgmt_filter suite0 suite1 d0 0 24 0505 action=pass`.
+The count is the number of matches left. Exhausted rules remain visible
+but inactive. Clear this one with `mgmt_filter suite0 suite1 d0 0 0505`.
+Unlimited rules always show `-1`. Reopen the file for each poll.

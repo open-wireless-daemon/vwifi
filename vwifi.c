@@ -16,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/random.h>
 #include <linux/rtnetlink.h>
+#include <linux/seq_file.h>
 #include <linux/string.h>
 #include <linux/timer.h>
 #if __has_include(<linux/unaligned.h>)
@@ -1816,6 +1817,16 @@ static int vwifi_frame_delay(struct vwifi_vif *src,
     return delay;
 }
 
+enum vwifi_mgmt_action {
+    VWIFI_MGMT_DROP,
+    VWIFI_MGMT_PASS,
+};
+
+static const char *const vwifi_mgmt_actions[] = {
+    [VWIFI_MGMT_DROP] = "drop",
+    [VWIFI_MGMT_PASS] = "pass",
+};
+
 /* A NULL endpoint matches any radio in this group. Offsets count from
  * the start of the 802.11 header, as in OWD's hwsim frame rules.
  */
@@ -1823,6 +1834,7 @@ struct vwifi_mgmt_filter {
     struct list_head list;
     struct vwifi_radio *src, *dst;
     int count;
+    enum vwifi_mgmt_action action;
     u16 offset;
     u8 subtype;
     u8 len;
@@ -1843,7 +1855,7 @@ static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
         return true;
 
     list_for_each_entry (rule, &src->group->mgmt_filters, list) {
-        if ((rule->src && rule->src != src->radio) ||
+        if (!rule->count || (rule->src && rule->src != src->radio) ||
             (rule->dst && rule->dst != dst->radio))
             continue;
         if (rule->subtype != U8_MAX && (!len || rule->subtype != buf[0]))
@@ -1852,11 +1864,10 @@ static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
             memcmp(buf + rule->offset, rule->match, rule->len))
             continue;
 
-        if (rule->count > 0 && !--rule->count) {
-            list_del(&rule->list);
-            kfree(rule);
-        }
-        return true;
+        /* Keep a spent rule until the writer clears or replaces it. */
+        if (rule->count > 0)
+            WRITE_ONCE(rule->count, rule->count - 1);
+        return rule->action == VWIFI_MGMT_DROP;
     }
     return false;
 }
@@ -7041,13 +7052,22 @@ static struct virtio_driver virtio_vwifi = {
     .remove = vwifi_virtio_remove,
 };
 
-/* mgmt_filter SRC DST SUBTYPE COUNT [[OFFSET] HEX] */
+/* mgmt_filter SRC DST SUBTYPE COUNT [[OFFSET] HEX] [action=ACTION] */
 static int vwifi_set_mgmt_filter(struct vwifi_group *group,
                                  int argc,
                                  char **argv)
 {
     struct vwifi_mgmt_filter filter = {.subtype = U8_MAX}, *rule, *new = NULL;
 
+    if (argc > 5 && !strncmp(argv[argc - 1], "action=", 7)) {
+        int action =
+            match_string(vwifi_mgmt_actions, ARRAY_SIZE(vwifi_mgmt_actions),
+                         argv[--argc] + 7);
+
+        if (action < 0)
+            return -EINVAL;
+        filter.action = action;
+    }
     if (argc < 5 || argc > 7)
         return -EINVAL;
     if (strcmp(argv[1], "*")) {
@@ -7216,8 +7236,67 @@ static ssize_t vwifi_control_write(struct file *file,
     return len;
 }
 
+static const char *vwifi_rule_phy(const struct vwifi_radio *radio)
+{
+    return radio ? wiphy_name(radio->wiphy) : "*";
+}
+
+static int vwifi_control_show(struct seq_file *seq, void *unused)
+{
+    struct vwifi_group *group = vwifi_group(current->nsproxy->net_ns);
+    struct vwifi_signal_override *signal;
+    struct vwifi_mgmt_filter *rule;
+    struct vwifi_filter *filter;
+    struct vwifi_radio *radio;
+
+    if (!capable(CAP_NET_ADMIN))
+        return -EPERM;
+
+    /* Control commands own the lists and RTNL protects wiphy names. Only
+     * the remaining counts can change during a dump, in the delivery path.
+     */
+    mutex_lock(&vwifi_control_lock);
+    rtnl_lock();
+    list_for_each_entry (radio, &vwifi_radios, list) {
+        if (radio->group == group)
+            seq_printf(seq, "radio %s %pM\n", vwifi_rule_phy(radio),
+                       radio->wiphy->perm_addr);
+    }
+    list_for_each_entry (signal, &group->signals, list)
+        seq_printf(seq, "signal %s %s %d\n", vwifi_rule_phy(signal->sta),
+                   vwifi_rule_phy(signal->ap), signal->dbm);
+    list_for_each_entry (filter, &group->filters, list)
+        seq_printf(seq, "filter %s %s 0x%04x %d\n", vwifi_rule_phy(filter->src),
+                   vwifi_rule_phy(filter->dst), ntohs(filter->proto),
+                   filter->delay_ms);
+    list_for_each_entry (rule, &group->mgmt_filters, list) {
+        seq_printf(seq, "mgmt_filter %s %s ", vwifi_rule_phy(rule->src),
+                   vwifi_rule_phy(rule->dst));
+        if (rule->subtype == U8_MAX)
+            seq_putc(seq, '*');
+        else
+            seq_printf(seq, "%02x", rule->subtype);
+        seq_printf(seq, " %d", READ_ONCE(rule->count));
+        if (rule->len)
+            seq_printf(seq, " %u %*phN", rule->offset, rule->len, rule->match);
+        seq_printf(seq, " action=%s\n", vwifi_mgmt_actions[rule->action]);
+    }
+    rtnl_unlock();
+    mutex_unlock(&vwifi_control_lock);
+    return 0;
+}
+
+static int vwifi_control_open(struct inode *inode, struct file *file)
+{
+    return single_open(file, vwifi_control_show, NULL);
+}
+
 static const struct file_operations vwifi_control_fops = {
     .owner = THIS_MODULE,
+    .open = vwifi_control_open,
+    .release = single_release,
+    .read = seq_read,
+    .llseek = seq_lseek,
     .write = vwifi_control_write,
 };
 
@@ -7226,7 +7305,7 @@ static struct dentry *vwifi_debugfs;
 static void vwifi_debugfs_init(void)
 {
     vwifi_debugfs = debugfs_create_dir("vwifi", NULL);
-    debugfs_create_file("control", 0200, vwifi_debugfs, NULL,
+    debugfs_create_file("control", 0600, vwifi_debugfs, NULL,
                         &vwifi_control_fops);
 }
 
