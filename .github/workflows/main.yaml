@@ -9,6 +9,29 @@ on:
   workflow_dispatch:
 
 jobs:
+  module:
+    name: Linux ${{ matrix.series }} (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        series: ['6.1', '6.6', '6.12', '6.18', '7.3']
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.33.1/install
+          install_sha256: 2bbe0d388d1bee5ee60ed67b844f428b6031a1b7c42d7d03319ad7133867290d
+      - name: Build and install vwifi
+        run: |
+          nix build --no-link -L -f tests/modules.nix \
+            --argstr series '${{ matrix.series }}' --argstr cc '${{ matrix.cc }}'
+
   validate:
     runs-on: ubuntu-latest
     steps:

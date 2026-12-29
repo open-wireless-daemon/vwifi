@@ -1,8 +1,32 @@
 # OWD FullMAC tests
 
-Run these commands from the `vwifi` checkout with `owd` and `ell` checked out
-alongside it. The [Nix expression](owd.nix) uses OWD's `.github/nix` package
-and kernel pins. The VM test needs a Linux Nix builder with KVM.
+Run these commands from the `vwifi` checkout. The driver and the tests
+in this directory are available under the [MIT license](../LICENSE).
+
+## Building the module
+
+The [CI matrix](../.github/workflows/main.yaml) builds and installs the
+module with GCC and Clang on x86_64 for Linux 6.1.194, 6.6.164, 6.12.121,
+6.18.67 and 7.3.8. The [standalone build](modules.nix) uses the same
+kernel releases on the local build platform and needs only this checkout.
+
+```sh
+nix build --no-link -L -f tests/modules.nix --argstr series 7.3 --argstr cc gcc
+nix build --no-link -L -f tests/modules.nix --argstr series 7.3 --argstr cc clang
+```
+
+The pinned distribution kernels use GCC. The Clang build prepares
+compiler-specific headers from the matching source and configuration
+and reuses the kernel's symbol table for modpost. It checks compilation
+and installation only. The VM loads the module built with the kernel's
+own toolchain.
+
+## Running the VM
+
+Check out `owd` and `ell` alongside `vwifi`. The [VM expression](owd.nix)
+uses OWD's `.github/nix` package and kernel pins. The VM test needs a Linux
+Nix builder with KVM. It runs the same FullMAC tests on all five pins.
+No driver feature requires a kernel-specific skip.
 
 ```sh
 # Build the driver and run the integration test in a NixOS VM.
