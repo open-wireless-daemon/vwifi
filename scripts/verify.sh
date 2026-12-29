@@ -4,6 +4,24 @@ export ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source $ROOT/scripts/common.sh
 
 final_ret=0
+supplicant_ctrl=/run/vwifi-verify-$$
+
+connect_station() {
+    local ns=$1
+    local dev=$2
+    local attempt
+
+    sudo ip netns exec "$ns" wpa_supplicant -B -Dnl80211 -i "$dev" \
+        -O "$supplicant_ctrl" -c scripts/wpa_supplicant.conf || return 1
+    for attempt in {1..100}; do
+        if sudo ip netns exec "$ns" wpa_cli -p "$supplicant_ctrl" -i "$dev" status |
+            grep -q '^wpa_state=COMPLETED$'; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
 
 probe_kmod cfg80211
 if [ $? -ne 0 ]; then
@@ -99,7 +117,7 @@ if [ $final_ret -eq 0 ]; then
     # STA vw1 performs scan and connect to TestAP
     sudo ip netns exec ns1 iw dev vw1 scan > scan_result.log
     cat scan_result.log | grep -o -E '([[:xdigit:]]{1,2}:){5}[[:xdigit:]]{1,2}'| tail -n 1 > scan_bssid.log
-    sudo ip netns exec ns1 iw dev vw1 connect test
+    connect_station ns1 vw1 || final_ret=4
     sudo ip netns exec ns1 iw dev vw1 link | grep -o -E '([[:xdigit:]]{1,2}:){5}[[:xdigit:]]{1,2}' > connected.log
 
     DIFF=$(diff connected.log scan_bssid.log)
@@ -115,7 +133,7 @@ if [ $final_ret -eq 0 ]; then
     # STA vw2 performs scan and connect to TestAP
     sudo ip netns exec ns2 iw dev vw2 scan > scan_result.log
     cat scan_result.log | grep -o -E '([[:xdigit:]]{1,2}:){5}[[:xdigit:]]{1,2}'| tail -n 1 > scan_bssid.log
-    sudo ip netns exec ns2 iw dev vw2 connect test
+    connect_station ns2 vw2 || final_ret=5
     sudo ip netns exec ns2 iw dev vw2 link | grep -o -E '([[:xdigit:]]{1,2}:){5}[[:xdigit:]]{1,2}' > connected.log
 
     DIFF=$(diff connected.log scan_bssid.log)
@@ -236,8 +254,8 @@ if [ $final_ret -eq 0 ]; then
     counts=1000 # do get_station 1000 times
 
     for i in $(seq 1 1 $counts); do
-        vw0_signal=$(sudo ip netns exec ns0 \
-            iw dev vw0 station get $vw0_mac | grep "signal" | awk '{print $2}')
+        vw0_signal=$(sudo ip netns exec ns1 \
+            iw dev vw1 station get "$vw0_mac" | awk '$1 == "signal:" {print $2}')
         echo $vw0_signal >> rssi.txt
     done
 
@@ -258,6 +276,9 @@ if [ $final_ret -eq 0 ]; then
             break
         fi
     done
+
+    sudo ip netns exec ns1 wpa_cli -p "$supplicant_ctrl" -i vw1 terminate
+    sudo ip netns exec ns2 wpa_cli -p "$supplicant_ctrl" -i vw2 terminate
 fi
 
 if [ $final_ret -eq 0 ]; then

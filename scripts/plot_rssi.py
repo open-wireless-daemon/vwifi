@@ -16,11 +16,10 @@ if __name__ == '__main__':
 
     fig = plt.figure()
     ax = fig.add_subplot(1, 1, 1)
-    ax.set_title('RSSI of sta vw0')
+    ax.set_title('RSSI of AP vw0 as seen by station vw1')
     ax.set_xlabel('times get_station called')
     ax.set_ylabel('dBm')
 
     ax.plot(X, Y)
 
     plt.show()
-    
