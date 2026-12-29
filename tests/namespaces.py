@@ -7,7 +7,7 @@ group_sta = "02:00:00:00:01:02"
 
 def ns_command(ns: str, command: str) -> str:
     # Enter only the network namespace so debugfs stays mounted.
-    return f"nsenter --net=/run/netns/{ns} bash -c 'echo {command} > {ctl}'"
+    return f"nsenter --net=/run/netns/{ns} bash -c 'set -f; echo {command} > {ctl}'"
 
 
 def name_interface(ns: str, name: str) -> None:
@@ -83,8 +83,22 @@ with subtest("Scan and associate only within the creating namespace"):
         wait(f"{iw} link | grep 'freq: {freq}'")
         wait(f"ip netns exec {ns}-ap iw dev ap station get {group_sta}")
 
+with subtest("Scope management rules to the group's radios and validate selectors"):
+    for invalid in ("08 -1", "d0 -2", "d0 1 24 abc", "d0 1 24 zz",
+                    "d0 1 65535 04", "d0 -1 " + "00" * 33):
+        rule = f"mgmt_filter red-sta red-ap {invalid}"
+        error = machine.fail(ns_command("red", rule) + " 2>&1")
+        assert "Invalid argument" in error, error
+    machine.succeed(ns_command("red", "mgmt_filter * * d0 1 24 0409506f9a1a0101"),
+                    ns_command("red", "mgmt_filter * * d0 0 0409506f9a1a0101"),
+                    ns_command("red", "mgmt_filter red-sta red-ap * -1"),
+                    ns_command("red", "mgmt_filter red-sta red-ap * 0"))
+    # Leave a group-wide rule without radio references for namespace exit.
+    machine.succeed(ns_command("red", "mgmt_filter * * d0 -1 0409506f9a1a0108"))
+
 with subtest("Reject controls from outside the creator group with ENODEV"):
     for cmd in ["signal red-sta blue-ap -99", "filter blue-ap blue-sta 0 -1",
+                "mgmt_filter red-sta blue-ap d0 -1",
                 f"roam blue-sta {group_bssid}", "disconnect blue-sta 3", "del blue-ap"]:
         assert "No such device" in machine.fail(ns_command("red", cmd) + " 2>&1")
     machine.succeed("ip netns exec blue iw dev client link | grep -- '-42 dBm'")

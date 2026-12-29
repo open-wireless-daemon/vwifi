@@ -24,8 +24,16 @@ EOF""")
         wait(f"iw dev vw1 link | grep 'Connected to {ap0}'")
         client_mac = machine.succeed("cat /sys/class/net/vw1/address").strip()
         wait(f"hostapd_cli -i vw0 sta {client_mac} | grep AUTHORIZED")
-        machine.succeed(f"hostapd_cli -i vw0 bss_tm_req {client_mac} "
-                        f"disassoc_imminent=1 pref=1 neighbor={ap2},143,81,6,6 | grep OK")
+        transition = (f"hostapd_cli -i vw0 bss_tm_req {client_mac} "
+                      f"disassoc_imminent=1 pref=1 neighbor={ap2},143,81,6,6 | grep OK")
+        # The WNM category and BSS Transition Management Request action
+        # are the first two bytes after the management header.
+        control("mgmt_filter vw_phy0 vw_phy1 d0 1 24 0a07")
+        machine.succeed(transition)
+        wait("journalctl -u mgmt-events | grep 'vw0 .*mgmt TX status .*: no ack'")
+        machine.fail("journalctl -u owd | grep 'BSS transition received from AP'")
+        machine.succeed(f"iw dev vw1 link | grep 'Connected to {ap0}'")
+        machine.succeed(transition)
         wait("journalctl -u mgmt-events | grep 'vw0 .*mgmt TX status .*: acked'")
         wait(f"journalctl -u owd | grep 'BSS transition received from AP: {ap0}'")
         wait(f"iw dev vw1 link | grep 'Connected to {ap2}'")

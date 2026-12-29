@@ -79,6 +79,7 @@ struct vwifi_group {
     struct list_head ibss_list;
     struct list_head signals;
     struct list_head filters;
+    struct list_head mgmt_filters;
     struct list_head frames;
     struct timer_list delivery_timer;
     unsigned int pending;
@@ -770,8 +771,8 @@ static int vwifi_frame_delay(struct vwifi_vif *src,
                              struct vwifi_vif *dst,
                              __be16 proto);
 
-/* Management exchanges have no EtherType. Only a wildcard drop makes the
- * transmitter inaudible. Delay and protocol-specific rules affect data only.
+/* For simulated exchanges without frame bytes, only a wildcard Ethernet
+ * drop makes the transmitter inaudible.
  */
 static bool vwifi_blocked(struct vwifi_vif *src, struct vwifi_vif *dst)
 {
@@ -1043,6 +1044,11 @@ static struct ieee80211_channel *vwifi_mgmt_channel(struct vwifi_mgmt *mgmt)
     return NULL;
 }
 
+static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
+                               struct vwifi_vif *dst,
+                               const u8 *buf,
+                               size_t len);
+
 static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
                                const struct vwifi_mgmt_frame *tx)
 {
@@ -1062,7 +1068,7 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
             continue;
         chan = vwifi_mgmt_channel(dst);
         if (!chan || chan->center_freq != tx->chan->center_freq ||
-            vwifi_blocked(src->vif, dst->vif))
+            vwifi_mgmt_blocked(src->vif, dst->vif, tx->buf, tx->len))
             continue;
 
         /* A radio ACKs addressed frames independently of userspace watches. */
@@ -1438,6 +1444,63 @@ static int vwifi_frame_delay(struct vwifi_vif *src,
     return delay;
 }
 
+/* A NULL endpoint matches any radio in this group. Offsets count from
+ * the start of the 802.11 header, as in OWD's hwsim frame rules.
+ */
+struct vwifi_mgmt_filter {
+    struct list_head list;
+    struct vwifi_vif *src, *dst;
+    int count;
+    u16 offset;
+    u8 subtype;
+    u8 len;
+    u8 match[32];
+};
+
+/* Check eligible receivers under vif_list_lock. A one-shot rule counts
+ * matching deliveries, so other channels and destinations do not consume it.
+ */
+static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
+                               struct vwifi_vif *dst,
+                               const u8 *buf,
+                               size_t len)
+{
+    struct vwifi_mgmt_filter *rule;
+
+    if (vwifi_blocked(src, dst))
+        return true;
+
+    list_for_each_entry (rule, &src->group->mgmt_filters, list) {
+        if ((rule->src && rule->src != src) || (rule->dst && rule->dst != dst))
+            continue;
+        if (rule->subtype != U8_MAX && (!len || rule->subtype != buf[0]))
+            continue;
+        if (rule->offset + rule->len > len ||
+            memcmp(buf + rule->offset, rule->match, rule->len))
+            continue;
+
+        if (rule->count > 0 && !--rule->count) {
+            list_del(&rule->list);
+            kfree(rule);
+        }
+        return true;
+    }
+    return false;
+}
+
+static void vwifi_purge_mgmt_filters(struct vwifi_group *group,
+                                     struct vwifi_vif *vif)
+{
+    struct vwifi_mgmt_filter *rule, *tmp;
+
+    list_for_each_entry_safe (rule, tmp, &group->mgmt_filters, list) {
+        if (vif && rule->src != vif && rule->dst != vif)
+            continue;
+        list_del(&rule->list);
+        kfree(rule);
+    }
+}
+
 static void vwifi_flush_frames(struct vwifi_vif *vif)
 {
     struct vwifi_frame *frame, *tmp;
@@ -1457,6 +1520,7 @@ static void vwifi_purge_filters(struct vwifi_vif *vif)
     struct vwifi_filter *rule, *tmp;
 
     vwifi_flush_frames(vif);
+    vwifi_purge_mgmt_filters(vif->group, vif);
     list_for_each_entry_safe (rule, tmp, &vif->group->filters, list) {
         if (rule->src == vif || rule->dst == vif) {
             list_del(&rule->list);
@@ -1547,6 +1611,8 @@ static void vwifi_filters_exit(struct vwifi_group *group)
 #else
     del_timer_sync(&group->delivery_timer);
 #endif
+    /* Both endpoints can be wildcards, independent of a radio's lifetime. */
+    vwifi_purge_mgmt_filters(group, NULL);
 }
 
 static bool vwifi_queue_frame(struct vwifi_vif *src,
@@ -3019,6 +3085,7 @@ static int __net_init vwifi_net_init(struct net *net)
     INIT_LIST_HEAD(&group->ibss_list);
     INIT_LIST_HEAD(&group->signals);
     INIT_LIST_HEAD(&group->filters);
+    INIT_LIST_HEAD(&group->mgmt_filters);
     INIT_LIST_HEAD(&group->frames);
     timer_setup(&group->delivery_timer, vwifi_deliver_frames, 0);
     return 0;
@@ -4215,6 +4282,70 @@ static struct virtio_driver virtio_vwifi = {
     .remove = vwifi_virtio_remove,
 };
 
+/* mgmt_filter SRC DST SUBTYPE COUNT [[OFFSET] HEX] */
+static int vwifi_set_mgmt_filter(struct vwifi_group *group,
+                                 int argc,
+                                 char **argv)
+{
+    struct vwifi_mgmt_filter filter = {.subtype = U8_MAX}, *rule, *new = NULL;
+
+    if (argc < 5 || argc > 7)
+        return -EINVAL;
+    if (strcmp(argv[1], "*")) {
+        filter.src = vwifi_find_radio(group, argv[1]);
+        if (!filter.src)
+            return -ENODEV;
+    }
+    if (strcmp(argv[2], "*")) {
+        filter.dst = vwifi_find_radio(group, argv[2]);
+        if (!filter.dst)
+            return -ENODEV;
+        if (filter.src == filter.dst)
+            return -EINVAL;
+    }
+    if (strcmp(argv[3], "*") && (kstrtou8(argv[3], 16, &filter.subtype) ||
+                                 (filter.subtype & ~IEEE80211_FCTL_STYPE)))
+        return -EINVAL;
+    if (kstrtoint(argv[4], 10, &filter.count) || filter.count < -1)
+        return -EINVAL;
+
+    if (argc > 5) {
+        const char *hex = argv[argc - 1];
+        size_t len = strlen(hex);
+
+        filter.offset = DOT11_MGMT_HDR_LEN;
+        if (argc == 7 && kstrtou16(argv[5], 10, &filter.offset))
+            return -EINVAL;
+        if (!len || len % 2 || len / 2 > sizeof(filter.match) ||
+            filter.offset + len / 2 > IEEE80211_MAX_FRAME_LEN ||
+            hex2bin(filter.match, hex, len / 2))
+            return -EINVAL;
+        filter.len = len / 2;
+    }
+
+    if (filter.count) {
+        new = kmemdup(&filter, sizeof(filter), GFP_KERNEL);
+        if (!new)
+            return -ENOMEM;
+    }
+
+    spin_lock_bh(&vif_list_lock);
+    list_for_each_entry (rule, &group->mgmt_filters, list) {
+        if (rule->src != filter.src || rule->dst != filter.dst ||
+            rule->subtype != filter.subtype || rule->offset != filter.offset ||
+            rule->len != filter.len ||
+            memcmp(rule->match, filter.match, filter.len))
+            continue;
+        list_del(&rule->list);
+        kfree(rule);
+        break;
+    }
+    if (new)
+        list_add(&new->list, &group->mgmt_filters);
+    spin_unlock_bh(&vif_list_lock);
+    return 0;
+}
+
 /* Use wiphy names because interface names can repeat across namespaces. */
 static int vwifi_control(struct net *net, int argc, char **argv)
 {
@@ -4237,6 +4368,8 @@ static int vwifi_control(struct net *net, int argc, char **argv)
     }
     if (argc == 2 && !strcmp(argv[0], "del"))
         return vwifi_del_radio(group, argv[1]);
+    if (!strcmp(argv[0], "mgmt_filter"))
+        return vwifi_set_mgmt_filter(group, argc, argv);
 
     vif = vwifi_find_radio(group, argv[1]);
     if (!vif)
