@@ -5,10 +5,14 @@ such as scanning for dummy Wi-Fi networks, establishing connections, and
 disconnecting from them.
 
 It is built upon the [cfg80211 subsystem](https://www.kernel.org/doc/html/latest/driver-api/80211/cfg80211.html),
-which collaborates with FullMAC drivers. Currently, `vwifi` supports both
-Station Mode and Host AP Mode and is equipped with robust WPA/WPA2 security
-features. This enables users to configure a wireless environment using `vwifi`,
-`hostapd` (in HostAP mode interface), and `wpa_supplicant` (in station mode interface).
+which supports FullMAC drivers. A station running OWD or `wpa_supplicant`
+can connect to a `hostapd` access point. The daemons exchange WPA2 handshake
+frames and authorize the link. The driver simulates key installation and
+forwards data without encryption.
+
+The [OWD FullMAC tests](tests/README.md) run in a NixOS VM. They show how to
+create radios, control signal strength, trigger firmware roaming, and drop or
+delay frames in non-virtio mode.
 
 Moreover, when running on hypervisors like QEMU, `vwifi` functions as a virtio-net
 driver, allowing for inter-guest communication.
@@ -29,9 +33,9 @@ Install it using the following command:
 $ sudo apt install iw
 ```
 
-If running the test script (scripts/verify.sh), Python 3, hostapd, and some additional packages are necessary.
+The verification script uses hostapd, wpa_supplicant and Python 3.
 ```shell
-$ sudo apt install python3 python3-pip hostapd
+$ sudo apt install python3 python3-pip hostapd wpasupplicant
 $ pip3 install numpy matplotlib
 ```
 
@@ -75,13 +79,13 @@ $ sudo modprobe cfg80211
 ```
 
 Insert the `vwifi` driver.
-This will create three interfaces (the "station" parameter can be modified according to preference):
+This creates five interfaces. Set `station` to choose the initial count.
 ```shell
 $ sudo insmod vwifi.ko station=5
 ```
 
-Please note that interfaces can only be created in station mode during the initialization phase.
-However, they can be switched to Host AP mode later using hostapd.
+Interfaces start in station mode. You can switch them to AP mode with
+hostapd or use the [debugfs controls](tests/README.md) to add and remove radios.
 
 ### Checking Network Interfaces
 

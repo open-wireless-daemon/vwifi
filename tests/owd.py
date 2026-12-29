@@ -1,0 +1,157 @@
+from datetime import timedelta
+
+ctl = "/sys/kernel/debug/vwifi/control"
+timeout = timedelta(seconds=15)
+sta_mac = "02:00:00:00:00:11"
+ap0 = "00:76:77:30:00:00"
+ap2 = "00:76:77:32:00:00"
+
+
+def control(command: str) -> None:
+    machine.succeed(f"echo '{command}' > {ctl}")
+
+
+def wait(command: str) -> None:
+    machine.wait_until_succeeds(command, timeout=timeout)
+
+
+def start_ap(index: int, channel: int) -> None:
+    name = f"ap{index}"
+    machine.succeed(f"ip netns add {name}; iw phy vw_phy{index} set netns name {name}")
+    machine.succeed(f"""cat >/tmp/{name}.conf <<EOF
+interface=vw{index}
+driver=nl80211
+ctrl_interface=/run/hostapd
+hw_mode={"a" if channel > 14 else "g"}
+channel={channel}
+ssid=vwifi-test
+wpa=2
+wpa_passphrase=test-passphrase
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+EOF""")
+    machine.succeed(f"systemd-run --unit={name} ip netns exec {name} "
+                    f"/run/current-system/sw/bin/hostapd /tmp/{name}.conf")
+    wait(f"journalctl -u {name} | grep AP-ENABLED")
+    machine.succeed(f"ip -n {name} addr add 192.0.2.{index + 1}/24 dev vw{index}")
+
+
+def connected(index: int, bssid: str, freq: int) -> None:
+    wait(f"iwctl station vw1 show | grep -E 'ConnectedBss +{bssid}'")
+    wait("iwctl station vw1 show | grep -E 'State +connected'")
+    machine.succeed(f"iw dev vw1 link | grep 'freq: {freq}'")
+    wait(f"hostapd_cli -p /run/hostapd -i vw{index} sta {sta_mac} | grep AUTHORIZED")
+    machine.succeed(f"ping -I vw1 -c 1 -W 2 192.0.2.{index + 1}")
+
+
+machine.start()
+machine.wait_for_unit("multi-user.target")
+machine.succeed("if test -e /proc/sys/crypto/af_alg_restrict; then sysctl -w crypto.af_alg_restrict=0; fi")
+machine.succeed("modprobe cfg80211; insmod /etc/vwifi.ko station=3 fw_roam=1")
+machine.succeed("iw reg set US")
+wait("iw reg get | grep 'country US:'")
+try:
+    with subtest("Set the station address and rank two BSSes"):
+        machine.succeed(f"ip link set vw1 address {sta_mac}")
+        machine.succeed("grep 00:76:77:31:00:00 /sys/class/ieee80211/vw_phy1/macaddress")
+        start_ap(0, 6)
+        start_ap(2, 36)
+        control("signal vw_phy1 vw_phy0 -75")
+        control("signal vw_phy1 vw_phy2 -35")
+
+    with subtest("Connect with WPA2-PSK to the second AP"):
+        machine.succeed("systemctl start owd")
+        wait("iwctl station vw1 show")
+        machine.succeed("iwctl station vw1 scan")
+        wait("iwctl station vw1 get-networks | grep vwifi-test")
+        machine.succeed("timeout 20 iwctl --passphrase test-passphrase station vw1 connect vwifi-test")
+        machine.succeed("ip addr add 192.0.2.10/24 dev vw1")
+        connected(2, ap2, 5180)
+        machine.succeed("iw dev vw1 link | grep -- '-35 dBm'")
+        machine.succeed("iwctl known-networks vwifi-test set-property AutoConnect no")
+
+    with subtest("Drop and delay only IPv4 from the station"):
+        control("filter vw_phy1 vw_phy2 0x0800 -1")
+        machine.fail("ping -I vw1 -c 1 -W 1 192.0.2.3")
+        control("filter vw_phy1 vw_phy2 0x0800 150")
+        machine.succeed("ping -I vw1 -c 1 -W 2 192.0.2.3 | "
+                        "awk -F/ '/^rtt/ { ok = $5 >= 120 } END { exit !ok }'")
+        control("filter vw_phy1 vw_phy2 0x0800 0")
+
+    with subtest("Report low and high RSSI to cfg80211"):
+        # OWD skips automatic CQM setup on FullMAC. Set the threshold explicitly.
+        machine.succeed("iw dev vw1 cqm rssi -70 5")
+        control("signal vw_phy1 vw_phy2 -85")
+        wait("journalctl -u owd | grep 'above=0 signal=-85'")
+        control("signal vw_phy1 vw_phy2 -38")
+        wait("journalctl -u owd | grep 'above=1 signal=-38'")
+        machine.succeed("iw dev vw1 cqm rssi off")
+
+    with subtest("Firmware roam to the other band and reauthorize"):
+        control(f"roam vw_phy1 {ap0} 250")
+        wait("journalctl -u owd | grep 'new: fw-roaming'")
+        connected(0, ap0, 2437)
+        machine.fail(f"ip netns exec ap2 iw dev vw2 station get {sta_mac}")
+        machine.succeed("journalctl -u owd | grep 'old: fw-roaming, new: connected'")
+
+    with subtest("Disconnect during a roam without a new handshake"):
+        control(f"roam vw_phy1 {ap2} -1")
+        wait("iwctl station vw1 show | grep -E 'State +roaming'")
+        control("disconnect vw_phy1 4")
+        wait("iw dev vw1 link | grep 'Not connected'")
+        wait("iwctl station vw1 show | grep -E 'State +disconnected'")
+        machine.succeed("timeout 20 iwctl station vw1 connect vwifi-test")
+        connected(2, ap2, 5180)
+
+    with subtest("Kick a station and stop a connected AP"):
+        machine.succeed(f"hostapd_cli -i vw2 deauthenticate {sta_mac} reason=4 | grep OK")
+        # OWD retries another BSS on the same network after an AP kick.
+        connected(0, ap0, 2437)
+        machine.fail(f"ip netns exec ap2 iw dev vw2 station get {sta_mac}")
+        machine.succeed("systemctl stop ap2")
+        machine.succeed("ip -n ap0 link set vw0 down")
+        wait("iw dev vw1 link | grep 'Not connected'")
+        wait("iwctl station vw1 show | grep -E 'State +disconnected'")
+
+    with subtest("Remove and recreate a radio with a scan in progress"):
+        machine.succeed("systemctl stop owd ap0; rmmod vwifi")
+        machine.succeed("insmod /etc/vwifi.ko station=0")
+        control("add test-radio 02:00:00:00:00:21")
+        machine.fail(f"echo 'add test-radio 02:00:00:00:00:22' > {ctl}")
+        machine.succeed("ip link set vw0 up; iw dev vw0 scan trigger")
+        control("del test-radio")
+        control("add test-radio 02:00:00:00:00:21")
+
+    with subtest("Discover a hidden BSS only on its channel with a directed scan"):
+        control("add test-ap 02:00:00:00:00:22")
+        machine.succeed("""cat >/tmp/hidden.conf <<EOF
+interface=vw1
+driver=nl80211
+hw_mode=g
+channel=6
+ssid=vwifi-hidden
+ignore_broadcast_ssid=1
+EOF""")
+        machine.succeed("systemd-run --unit=hidden hostapd /tmp/hidden.conf")
+        wait("journalctl -u hidden | grep AP-ENABLED")
+        machine.succeed("ip link set vw0 up")
+        assert "02:00:00:00:00:22" not in machine.succeed("iw dev vw0 scan freq 2412")
+        masked = machine.succeed("iw dev vw0 scan freq 2437")
+        assert "02:00:00:00:00:22" in masked and "vwifi-hidden" not in masked
+        machine.succeed("iw dev vw0 scan freq 2437 ssid vwifi-hidden | grep 'SSID: vwifi-hidden'")
+        # iw -w can subscribe too late to see an immediate CONNECT event.
+        machine.succeed("iw dev vw0 connect vwifi-hidden 2437")
+        wait("iw dev vw0 link | grep 'Connected to 02:00:00:00:00:22'")
+        machine.fail(f"echo 'roam test-radio 02:00:00:00:00:22' > {ctl}")
+        machine.succeed("iw dev vw0 disconnect")
+        wait("iw dev vw0 link | grep 'Not connected'")
+        machine.succeed("iw dev vw0 connect vwifi-hidden 2437")
+        wait("iw dev vw0 link | grep 'Connected to 02:00:00:00:00:22'")
+        control("del test-ap")
+        wait("iw dev vw0 link | grep 'Not connected'")
+        control("del test-radio")
+        machine.succeed("rmmod vwifi")
+        machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
+except Exception:
+    print(machine.execute("journalctl -b -u owd -u ap0 -u ap2 -u hidden --no-pager; iw dev; dmesg | tail -60")[1])
+    raise
