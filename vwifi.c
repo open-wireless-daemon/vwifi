@@ -3515,7 +3515,13 @@ static int vwifi_get_key(struct wiphy *wiphy,
     static const u8 seq[6] = {};
     struct key_params params = {.seq = seq, .seq_len = sizeof(seq)};
 
-    if (vif->wdev.iftype != NL80211_IFTYPE_ADHOC || pairwise || mac_addr ||
+    /* Only IBSS tracks keys. AP users fall back to a zero RSC when
+     * the driver does not support reading the group key.
+     */
+    if (vif->wdev.iftype != NL80211_IFTYPE_ADHOC)
+        return -EOPNOTSUPP;
+
+    if (pairwise || mac_addr ||
         key_idx >= ARRAY_SIZE(vif->ibss_group_ciphers) ||
         !vif->ibss_group_ciphers[key_idx])
         return -ENOENT;

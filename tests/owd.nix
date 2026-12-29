@@ -74,6 +74,7 @@ let
       ./dpp.py
       ./scans.py
       ./measurement.py
+      ./ap.py
     ] + ''
       # systemctl stop can succeed even when the daemon crashes on exit.
       machine.fail("journalctl -b -u owd -u owd-adhoc | grep -E 'Aborting .signal|Failed with result'")
