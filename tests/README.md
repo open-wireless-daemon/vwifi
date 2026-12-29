@@ -88,6 +88,9 @@ frames stay within the creating namespace's group. The test counts TX
 status events by cookie, checks reception during a broadcast frame's
 response window and distinguishes a lost frame from a lost ACK.
 
+The [neighboring AP test](obss.py) starts hostapd with userspace AP
+management. A legacy AP on the same channel must trigger HT protection.
+
 The [radio measurement tests](measurement.py) check an ANQP exchange
 with a Hotspot 2.0 AP before association. Once connected to a second
 AP, OWD answers a beacon request by scanning for the first AP on a
@@ -232,6 +235,9 @@ or repeated options cause the command to fail.
   driver verifies the AP's EAPOL-Key messages, unwraps the group key and
   installs simulated pairwise and group keys. Data frames remain plaintext.
   Combine with `fw_roam` to repeat the handshake on a second AP.
+- `features=ap_mlme` lets hostapd handle AP management frames. This
+  applies to the AP radio only. The station still uses FullMAC CONNECT.
+  Hostapd can subscribe to neighboring beacons on its channel.
 - `iftype_disable` accepts `station`, `ap`, `adhoc`, `p2p_device`, `p2p_client`, `p2p_go`
   and `mesh_point`. Disabling an unsupported mode has no effect. The
   initial interface uses the first remaining mode in the order station,

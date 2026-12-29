@@ -189,7 +189,8 @@ struct vwifi_beacon {
     u8 assocresp_ies[IEEE80211_MAX_DATA_LEN];
     u32 len;
     size_t head_len;
-    u8 ies[IE_MAX_LEN];
+    struct_group(frame, u8 header[DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN];
+                 u8 ies[IE_MAX_LEN];);
     bool probe_template;
     size_t probe_extra_len, probe_ie_len;
     u8 probe_extra[IE_MAX_LEN];
@@ -833,7 +834,7 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
                             struct vwifi_beacon *bcn,
                             const struct cfg80211_beacon_data *beacon)
 {
-    size_t offset = DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN;
+    size_t offset = sizeof(bcn->header);
     size_t head = vif->ap_enabled ? bcn->head_len : 0;
     size_t tail = vif->ap_enabled ? bcn->len - head : 0;
     const struct element *hs20;
@@ -892,7 +893,7 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
         const struct ieee80211_mgmt *hdr = (const void *) beacon->head;
 
         bcn->capability = le16_to_cpu(hdr->u.beacon.capab_info);
-        memcpy(bcn->ies, beacon->head + offset, head);
+        memcpy(&bcn->frame, beacon->head, beacon->head_len);
     }
 
     bcn->head_len = head;
@@ -1153,15 +1154,44 @@ static void vwifi_csa_count(u8 *ies, size_t len, u8 count)
         ies[ie - ies + 5] = count;
 }
 
-/* Only associated stations listen between scans. Updating every radio's
- * cache here would bypass scan frequency and SSID filters.
+static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
+                               struct vwifi_vif *dst,
+                               const u8 *buf,
+                               size_t len);
+
+/* Userspace AP MLME subscribes to beacons from neighboring BSSes.
+ * Report these directly without populating the receiver's scan cache.
  */
+static void vwifi_report_obss(struct vwifi_vif *ap)
+{
+    struct vwifi_beacon *bcn = &ap->beacon;
+    const u8 *frame = (const void *) &bcn->frame;
+    size_t len = sizeof(bcn->header) + bcn->len;
+    u32 freq = ap->chandef.chan->center_freq;
+    struct vwifi_vif *peer;
+
+    put_unaligned_le64(div_u64(ktime_get_boottime_ns(), NSEC_PER_USEC),
+                       bcn->header + DOT11_MGMT_HDR_LEN);
+    list_for_each_entry (peer, &ap->group->ap_list, ap_list) {
+        if (peer->radio == ap->radio ||
+            !(peer->wdev.wiphy->flags & WIPHY_FLAG_REPORTS_OBSS) ||
+            peer->chandef.chan->center_freq != freq ||
+            vwifi_mgmt_blocked(ap, peer, frame, len))
+            continue;
+
+        cfg80211_report_obss_beacon(peer->wdev.wiphy, frame, len, freq,
+                                    vwifi_signal(peer, ap));
+    }
+}
+
+/* Only associated stations update their scan cache between scans. */
 static enum hrtimer_restart vwifi_beacon(struct hrtimer *timer)
 {
     struct vwifi_vif *vif = container_of(timer, struct vwifi_vif, beacon_timer);
     struct vwifi_vif *sta;
 
     spin_lock_bh(&vif_list_lock);
+    vwifi_report_obss(vif);
     list_for_each_entry (sta, &vif->bss_list, bss_list) {
         struct cfg80211_bss *bss = vwifi_report_ap(sta, vif, false);
 
@@ -1269,11 +1299,6 @@ static struct ieee80211_channel *vwifi_mgmt_channel(struct vwifi_mgmt *mgmt)
         return vif->ibss_chandef.chan;
     return NULL;
 }
-
-static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
-                               struct vwifi_vif *dst,
-                               const u8 *buf,
-                               size_t len);
 
 /* The simulated scan visits every requested frequency within one scan
  * timeout. Responses must arrive before scan_done on a probed channel.
@@ -3466,6 +3491,10 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         }
         goto out;
     }
+    if (!(ap->wdev.wiphy->flags & WIPHY_FLAG_HAVE_AP_SME)) {
+        err = -EOPNOTSUPP;
+        goto out;
+    }
     if (sta->ap &&
         (ap->privacy != sta->ap->privacy || sta->ssid_len != sme->ssid_len ||
          memcmp(sta->ssid, sme->ssid, sta->ssid_len))) {
@@ -5167,7 +5196,11 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
         else if (!strcmp(name, "psk_offload"))
             wiphy_ext_feature_set(wiphy,
                                   NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
-        else
+        else if (!strcmp(name, "ap_mlme")) {
+            wiphy->flags &= ~WIPHY_FLAG_HAVE_AP_SME;
+            wiphy->flags |= WIPHY_FLAG_REPORTS_OBSS;
+            wiphy->features |= NL80211_FEATURE_FULL_AP_CLIENT_STATE;
+        } else
             return -EINVAL;
     }
 
@@ -5215,8 +5248,9 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
         wiphy->n_iface_combinations = 1;
     }
     wiphy->features |= NL80211_FEATURE_MAC_ON_CREATE | NL80211_FEATURE_SAE;
-    if (wiphy->interface_modes &
-        (BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_P2P_GO)))
+    if ((wiphy->flags & WIPHY_FLAG_HAVE_AP_SME) &&
+        (wiphy->interface_modes &
+         (BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_P2P_GO))))
         wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AP_PMKSA_CACHING);
 
     wiphy->cipher_suites = bands->ciphers;

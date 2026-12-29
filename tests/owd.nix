@@ -77,6 +77,7 @@ let
       ./sae.py
       ./reassoc.py
       ./interfaces.py
+      ./obss.py
       ./p2p.py
       ./mgmt.py
       ./dpp.py
