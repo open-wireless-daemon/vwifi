@@ -663,6 +663,7 @@ static int vwifi_set_signal(struct vwifi_vif *sta,
                             int dbm)
 {
     struct vwifi_signal_override *entry;
+    struct vwifi_mgmt *mgmt;
 
     if (sta == ap || dbm < -127 || dbm >= 0)
         return -EINVAL;
@@ -678,8 +679,12 @@ static int vwifi_set_signal(struct vwifi_vif *sta,
     }
 
     entry->dbm = dbm;
-    if (sta->ap == ap)
-        vwifi_check_cqm(sta);
+    list_for_each_entry (mgmt, &sta->group->mgmt, list) {
+        struct vwifi_vif *vif = mgmt->vif;
+
+        if (vif->radio == sta && vif->ap && vif->ap->radio == ap)
+            vwifi_check_cqm(vif);
+    }
     return 0;
 }
 
@@ -851,6 +856,8 @@ static void inform_bss(struct vwifi_vif *sta)
         bool wildcard = !req->n_ssids, directed = false;
         int i;
 
+        if (ap->radio == sta->radio)
+            continue;
         if (!is_zero_ether_addr(req->bssid) &&
             !is_broadcast_ether_addr(req->bssid) &&
             !ether_addr_equal(req->bssid, ap->bssid))
@@ -868,6 +875,11 @@ static void inform_bss(struct vwifi_vif *sta)
 
             if (!ssid->ssid_len)
                 wildcard = true;
+            else if (sta->wdev.iftype == NL80211_IFTYPE_P2P_DEVICE &&
+                     ap->wdev.iftype == NL80211_IFTYPE_P2P_GO &&
+                     ssid->ssid_len == 7 && !memcmp(ssid->ssid, "DIRECT-", 7) &&
+                     ap->ssid_len >= 7 && !memcmp(ap->ssid, "DIRECT-", 7))
+                directed = true;
             else if (ssid->ssid_len == ap->ssid_len &&
                      !memcmp(ssid->ssid, ap->ssid, ssid->ssid_len))
                 directed = true;
@@ -1125,7 +1137,8 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
     bool multicast = is_multicast_ether_addr(hdr->da);
     u16 stype = le16_to_cpu(hdr->frame_control) & IEEE80211_FCTL_STYPE;
     struct vwifi_mgmt *dst;
-    bool ack = false;
+    struct vwifi_vif *last_radio = NULL;
+    bool blocked = false, ack = false;
 
     list_for_each_entry (dst, &src->vif->group->mgmt, list) {
         struct ieee80211_channel *chan;
@@ -1141,8 +1154,18 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
         chan = scan_resp ? vwifi_probe_channel(dst->scan, tx->chan->center_freq,
                                                hdr->bssid)
                          : vwifi_mgmt_channel(dst);
-        if (!chan || chan->center_freq != tx->chan->center_freq ||
-            vwifi_mgmt_blocked(src->vif, dst->vif, tx->buf, tx->len))
+        if (!chan || chan->center_freq != tx->chan->center_freq)
+            continue;
+
+        /* A single over-the-air delivery may reach multiple interfaces.
+         * Consume a counted filter only once per receiving radio.
+         */
+        if (dst->vif->radio != last_radio) {
+            last_radio = dst->vif->radio;
+            blocked =
+                vwifi_mgmt_blocked(src->vif, last_radio, tx->buf, tx->len);
+        }
+        if (blocked)
             continue;
 
         /* A radio ACKs addressed frames independently of userspace watches. */
@@ -1245,7 +1268,11 @@ static void vwifi_mgmt_init(struct vwifi_mgmt *mgmt,
     timer_setup(&mgmt->timer, vwifi_mgmt_timer, 0);
     INIT_LIST_HEAD(&mgmt->tx_queue);
     spin_lock_bh(&vif_list_lock);
-    list_add_tail(&mgmt->list, &vif->group->mgmt);
+    /* Keep each radio's endpoints adjacent for vwifi_mgmt_deliver(). */
+    if (vif == vif->radio)
+        list_add_tail(&mgmt->list, &vif->group->mgmt);
+    else
+        list_add(&mgmt->list, &vif->radio->mgmt.list);
     spin_unlock_bh(&vif_list_lock);
 }
 
@@ -2046,6 +2073,8 @@ static struct vwifi_vif *vwifi_find_ap(struct vwifi_vif *sta,
     struct vwifi_vif *ap, *result = ERR_PTR(-ENOENT);
 
     list_for_each_entry (ap, &sta->group->ap_list, ap_list) {
+        if (sta->radio == ap->radio)
+            continue;
         if (bssid && !ether_addr_equal(ap->bssid, bssid))
             continue;
         if (channel && channel->center_freq != ap->channel->center_freq)
@@ -2613,6 +2642,8 @@ static int vwifi_del_virtual_intf(struct wiphy *wiphy,
     if (vif == vif->radio)
         return -EOPNOTSUPP;
     cancel_delayed_work_sync(&vif->roam_work);
+    if (!vif->ndev)
+        vwifi_stop_p2p_device(wiphy, wdev);
     cfg80211_unregister_wdev(wdev);
     vwifi_mgmt_deinit(&vif->mgmt);
     cancel_work_sync(&vif->cqm_work);
@@ -2629,24 +2660,18 @@ static int vwifi_change_iface(struct wiphy *wiphy,
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(ndev);
 
-    if (vwifi_group_type(type) != (vif != vif->radio))
+    if (vwifi_group_type(type) != (vif != vif->radio) ||
+        (!vwifi_group_type(type) && type != NL80211_IFTYPE_STATION &&
+         type != NL80211_IFTYPE_AP && type != NL80211_IFTYPE_ADHOC))
         return -EOPNOTSUPP;
-    switch (type) {
-    case NL80211_IFTYPE_P2P_CLIENT:
-    case NL80211_IFTYPE_P2P_GO:
-    case NL80211_IFTYPE_STATION:
-    case NL80211_IFTYPE_AP:
-        ndev->ieee80211_ptr->iftype = type;
-        break;
-    case NL80211_IFTYPE_ADHOC:
-        pr_info("vwifi: %s start acting in IBSS mode.\n", ndev->name);
-        ndev->ieee80211_ptr->iftype = type;
-        break;
-    default:
-        pr_info("vwifi: invalid interface type %u\n", type);
-        return -EINVAL;
-    }
+    if (type == vif->wdev.iftype)
+        return 0;
 
+    /* cfg80211 may change roles without closing the netdev. */
+    vwifi_mgmt_stop(&vif->mgmt);
+    vif->wdev.iftype = type;
+    if (netif_running(ndev))
+        vwifi_mgmt_start(&vif->mgmt);
     return 0;
 }
 
@@ -4529,6 +4554,8 @@ static int vwifi_virtio_probe_locked(struct virtio_device *vdev)
     spin_unlock_bh(&vif_list_lock);
     if (vif->group != vwifi_group(&init_net))
         return -EINVAL;
+    if (!list_is_singular(&vif->wdev.wiphy->wdev_list))
+        return -EBUSY;
 
     /* We assum VIRTIO_NET_F_MRG_RXBUF feature is off on the device */
     if (virtio_has_feature(vdev, VIRTIO_F_VERSION_1))
@@ -4563,13 +4590,17 @@ static int vwifi_virtio_probe_locked(struct virtio_device *vdev)
     return 0;
 }
 
-/* Don't allow a hotplugged virtio device to race radio removal. */
+/* Serialize the single-interface check and enabling virtio with both
+ * radio removal and creation of P2P interfaces under RTNL.
+ */
 static int vwifi_virtio_probe(struct virtio_device *vdev)
 {
     int err;
 
     mutex_lock(&vwifi_control_lock);
+    rtnl_lock();
     err = vwifi_virtio_probe_locked(vdev);
+    rtnl_unlock();
     mutex_unlock(&vwifi_control_lock);
     return err;
 }
