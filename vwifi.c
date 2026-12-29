@@ -4,6 +4,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/random.h>
+#include <linux/rtnetlink.h>
 #include <linux/string.h>
 #include <linux/timer.h>
 #include <linux/version.h>
@@ -24,7 +25,7 @@ MODULE_DESCRIPTION("virtual cfg80211 driver");
 #define NAME_PREFIX "vw"
 #define NDEV_NAME NAME_PREFIX "%d"
 
-#define VWIFI_WIPHY_NAME_LEN 12
+#define VWIFI_WIPHY_NAME_LEN (NL80211_WIPHY_NAME_MAXLEN + 1)
 #define VWIFI_WIPHY_PREFIX "vw_phy"
 
 #define DOT11_MGMT_HDR_LEN 24      /* d11 management header len */
@@ -75,11 +76,6 @@ static DEFINE_SPINLOCK(vif_list_lock);
 /* SME stands for "station management entity" */
 enum sme_state { SME_DISCONNECTED, SME_CONNECTING, SME_CONNECTED };
 
-/* Each virtual interface contains a wiphy, vwifi_wiphy_counter is responsible
- * for recording the number of wiphy in vwifi.
- */
-static atomic_t vwifi_wiphy_counter = ATOMIC_INIT(0);
-
 /* Virtual interface pointed to by netdev_priv(). Fields in the structure are
  * interface-dependent. Every interface has its own vwifi_vif, regardless of the
  * interface mode (STA, AP, IBSS...).
@@ -105,7 +101,7 @@ struct vwifi_vif {
     struct mutex lock;
 
     /* Split logic for the interface mode */
-    union {
+    struct {
         /* Structure for STA mode */
         struct {
             /* For the case the STA is going to roam to another BSS */
@@ -1027,6 +1023,7 @@ static netdev_tx_t vwifi_ndo_start_xmit(struct sk_buff *skb,
  */
 static struct net_device_ops vwifi_ndev_ops = {
     .ndo_open = vwifi_ndo_open,
+    .ndo_set_mac_address = eth_mac_addr,
     .ndo_stop = vwifi_ndo_stop,
     .ndo_start_xmit = vwifi_ndo_start_xmit,
     .ndo_get_stats = vwifi_ndo_get_stats,
@@ -1486,100 +1483,56 @@ static void vwifi_virtio_scan_complete(struct timer_list *t);
  * interfaces. The interface mode is set to STA mode. To change the interface
  * type, use the change_virtual_intf() function.
  */
-static struct wireless_dev *vwifi_interface_add(struct wiphy *wiphy, int if_idx)
+static int vwifi_interface_add(struct wiphy *wiphy)
 {
-    struct net_device *ndev = NULL;
-    struct vwifi_vif *vif = NULL;
+    struct net_device *ndev;
+    struct vwifi_vif *vif;
+    int err;
 
-    /* allocate network device context. */
-    ndev = alloc_netdev(sizeof(struct vwifi_vif), NDEV_NAME, NET_NAME_ENUM,
-                        ether_setup);
-
+    ndev = alloc_netdev(sizeof(*vif), NDEV_NAME, NET_NAME_ENUM, ether_setup);
     if (!ndev)
-        goto error_alloc_ndev;
+        return -ENOMEM;
 
-    /* fill private data of network context. */
     vif = ndev_get_vwifi_vif(ndev);
     vif->ndev = ndev;
-
-    /* fill wireless_dev context.
-     * wireless_dev with net_device can be represented as inherited class of
-     * single net_device.
-     */
     vif->wdev.wiphy = wiphy;
     vif->wdev.netdev = ndev;
     vif->wdev.iftype = NL80211_IFTYPE_STATION;
-    vif->ndev->ieee80211_ptr = &vif->wdev;
-
-    /* set network device hooks. should implement ndo_start_xmit() at least */
-    vif->ndev->netdev_ops = &vwifi_ndev_ops;
-
-    /* Add here proper net_device initialization */
-    vif->ndev->features |= NETIF_F_HW_CSUM;
-
-    /* The first byte is '\0' to avoid being a multicast
-     * address (the first byte of multicast addrs is odd).
-     */
-    char intf_name[ETH_ALEN] = {0};
-    snprintf(intf_name + 1, ETH_ALEN - 1, "%s%d", NAME_PREFIX, if_idx);
+    ndev->ieee80211_ptr = &vif->wdev;
+    ndev->netdev_ops = &vwifi_ndev_ops;
+    ndev->features |= NETIF_F_HW_CSUM;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
-    eth_hw_addr_set(vif->ndev, intf_name);
+    eth_hw_addr_set(ndev, wiphy->perm_addr);
 #else
-    memcpy(vif->ndev->dev_addr, intf_name, ETH_ALEN);
+    ether_addr_copy(ndev->dev_addr, wiphy->perm_addr);
 #endif
 
-    /* register network device. If everything is ok, there should be new
-     * network device: $ ip a
-     * owl0: <BROADCAST,MULTICAST> mtu 1500 qdisc
-     *       noop state DOWN group default link/ether 00:00:00:00:00:00
-     *       brd ff:ff:ff:ff:ff:ff
-     */
-    if (register_netdev(vif->ndev))
-        goto error_ndev_register;
-
-    /* Initialize connection information */
-    memset(vif->bssid, 0, ETH_ALEN);
-    memset(vif->ssid, 0, IEEE80211_MAX_SSID_LEN);
-    memset(vif->req_ssid, 0, IEEE80211_MAX_SSID_LEN);
-    vif->scan_request = NULL;
-    vif->sme_state = SME_DISCONNECTED;
-    vif->conn_time = 0;
-    vif->active_time = 0;
-    vif->disconnect_reason_code = 0;
-    vif->ap = NULL;
-    vif->bss_sta_table_entry_num = 0;
-
+    /* All callbacks must be ready before register_netdev publishes the vif. */
     mutex_init(&vif->lock);
     mutex_init(&vif->bss_sta_table_lock);
-
-    /* Initialize timer of scan_timeout */
+    INIT_LIST_HEAD(&vif->bss_list);
+    INIT_LIST_HEAD(&vif->rx_queue);
+    INIT_LIST_HEAD(&vif->ap_list);
+    INIT_LIST_HEAD(&vif->ibss_list);
+    hash_init(vif->bss_sta_table);
     timer_setup(&vif->scan_timeout, vwifi_scan_timeout, 0);
     timer_setup(&vif->scan_complete, vwifi_virtio_scan_complete, 0);
-
     INIT_WORK(&vif->ws_connect, vwifi_connect_routine);
     INIT_WORK(&vif->ws_disconnect, vwifi_disconnect_routine);
     INIT_WORK(&vif->ws_scan, vwifi_scan_routine);
     INIT_WORK(&vif->ws_scan_timeout, vwifi_scan_timeout_work);
 
-    /* Initialize rx_queue */
-    INIT_LIST_HEAD(&vif->rx_queue);
+    err = register_netdev(ndev);
+    if (err) {
+        free_netdev(ndev);
+        return err;
+    }
 
-    hash_init(vif->bss_sta_table);
-
-    /* Add vif into global vif_list */
     spin_lock_bh(&vif_list_lock);
     list_add_tail(&vif->list, &vwifi->vif_list);
     spin_unlock_bh(&vif_list_lock);
-
-    return &vif->wdev;
-
-error_ndev_register:
-    free_netdev(vif->ndev);
-error_alloc_ndev:
-    wiphy_unregister(wiphy);
-    wiphy_free(wiphy);
-    return NULL;
+    return 0;
 }
 
 /* Called by kernel when user decided to change the interface type. */
@@ -2016,6 +1969,10 @@ static int vwifi_delete_interface(struct vwifi_vif *vif)
         mutex_unlock(&vif->lock);
     }
 
+    spin_lock_bh(&vif_list_lock);
+    list_del(&vif->list);
+    spin_unlock_bh(&vif_list_lock);
+
     /* Deallocate net_device */
     unregister_netdev(vif->ndev);
     free_netdev(vif->ndev);
@@ -2067,6 +2024,7 @@ static int vwifi_set_tx_power(struct wiphy *wiphy,
         break;
 
     default:
+        mutex_unlock(&vif->lock);
         return -EINVAL; /* Invalid parameter */
     }
 
@@ -2256,16 +2214,22 @@ static const struct ieee80211_rate vwifi_supported_rates[] = {
     RATE_ENT(360, 0x200), RATE_ENT(480, 0x400), RATE_ENT(540, 0x800),
 };
 
-/* Describes supported band of 2GHz. */
-static struct ieee80211_supported_band nf_band_2ghz;
+/* cfg80211 modifies channel and rate flags when registering a wiphy. Each
+ * radio owns its copies for the entire lifetime of the wiphy.
+ */
+struct vwifi_bands {
+    struct ieee80211_supported_band band_2ghz, band_5ghz;
+    struct ieee80211_channel
+        channels_2ghz[ARRAY_SIZE(vwifi_supported_channels_2ghz)];
+    struct ieee80211_channel
+        channels_5ghz[ARRAY_SIZE(vwifi_supported_channels_5ghz)];
+    struct ieee80211_rate rates_2ghz[ARRAY_SIZE(vwifi_supported_rates)];
+    struct ieee80211_rate rates_5ghz[ARRAY_SIZE(vwifi_supported_rates) - 4];
+};
 
-/* Describes supported band of 5GHz. */
-static struct ieee80211_supported_band nf_band_5ghz;
-
-/* Unregister and free virtual interfaces and wiphy. */
 static void vwifi_free(void)
 {
-    struct vwifi_vif *vif = NULL, *safe = NULL;
+    struct vwifi_vif *vif, *safe;
 
     spin_lock_bh(&vif_list_lock);
     list_for_each_entry_safe (vif, safe, &vwifi->vif_list, list) {
@@ -2279,136 +2243,93 @@ static void vwifi_free(void)
     kfree(vwifi);
 }
 
-/* Allocate and register wiphy.
- * Virtual interfaces should be created by nl80211, which will call
- * cfg80211_ops->add_iface(). This program creates a wiphy for every
- * virtual interface, which means a virtual interface has a physical (virtual)
- * adapter associated with it.
- */
-static struct wiphy *vwifi_cfg80211_add(void)
+static struct vwifi_vif *vwifi_find_radio(const char *name)
 {
-    struct wiphy *wiphy = NULL;
-    enum nl80211_band band;
+    struct vwifi_vif *vif, *found = NULL;
 
-    /* In order to customize vwifi's wiphy name, we use vwifi_wiphy_counter to
-     * keep track of the number of wiphy in vwifi, and use vwifi_wiphy_idx to
-     * retreive the value of vwifi_wiphy_counter.
-     */
-    int vwifi_wiphy_idx = atomic_inc_return(&vwifi_wiphy_counter);
-
-    /* atomic_inc_return makes it start at 1, make it start at 0 */
-    vwifi_wiphy_idx--;
-    if (unlikely(vwifi_wiphy_idx < 0)) {
-        atomic_dec(&vwifi_wiphy_counter);
-        return NULL;
-    }
-
-    /* allocate wiphy context. It is possible just to use wiphy_new().
-     * wiphy should represent physical FullMAC wireless device. We need
-     * to implement add_virtual_intf() from cfg80211_ops for adding
-     * interface(s) on top of a wiphy.
-     * NULL means use the default phy%d naming.
-     * vwifi_wiphy_name is the custom-made vw_phy%d naming we use for
-     * wiphy in vwifi.
-     */
-
-    /* Reference:
-     * https://elixir.bootlin.com/linux/v6.7/source/net/wireless/core.c#L447
-     * The default phy%d naming for wiphy in linux kernel depends on the value
-     * of a static variable wiphy_counter. The value of wiphy_counter will never
-     * decrease even if we unregister the wiphy. This behavior ensures that the
-     * naming and indexing for `struct wiphy` will be absolutely unique.
-     * However, the kernel might have other modules or projects also utilizing
-     * `struct wiphy`, which will cause some confusion of wiphy's index and
-     * naming when using the default naming scheme. We implement a custom-made
-     * name "vw_phy%d" for wiphy in vwifi device driver, in order to seperate
-     * the naming and indexing for `struct wiphy` in vwifi.
-     */
-    char vwifi_wiphy_name[VWIFI_WIPHY_NAME_LEN] = {0};
-    snprintf(vwifi_wiphy_name, VWIFI_WIPHY_NAME_LEN, "%s%d", VWIFI_WIPHY_PREFIX,
-             vwifi_wiphy_idx);
-
-    wiphy = wiphy_new_nm(&vwifi_cfg_ops, 0, vwifi_wiphy_name);
-    if (!wiphy) {
-        pr_info("couldn't allocate wiphy device\n");
-        return NULL;
-    }
-
-    /* FIXME: set device object as wiphy "parent" */
-    /* set_wiphy_dev(ret->wiphy, dev); */
-
-    /* wiphy should determinate its type.
-     * add other required types like  "BIT(NL80211_IFTYPE_STATION) |
-     * BIT(NL80211_IFTYPE_AP)" etc.
-     */
-    wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
-                             BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_ADHOC);
-
-    for (band = NL80211_BAND_2GHZ; band < NUM_NL80211_BANDS; band++) {
-        /* FIXME: add other band capabilities if needed, such as 40 width */
-        switch (band) {
-        case NL80211_BAND_2GHZ:
-            nf_band_2ghz.ht_cap.cap = IEEE80211_HT_CAP_SGI_20;
-            nf_band_2ghz.ht_cap.ht_supported = false;
-            nf_band_2ghz.channels =
-                kmemdup(vwifi_supported_channels_2ghz,
-                        sizeof(vwifi_supported_channels_2ghz), GFP_KERNEL);
-            nf_band_2ghz.n_channels = ARRAY_SIZE(vwifi_supported_channels_2ghz);
-            nf_band_2ghz.bitrates =
-                kmemdup(vwifi_supported_rates, sizeof(vwifi_supported_rates),
-                        GFP_KERNEL);
-            nf_band_2ghz.n_bitrates = ARRAY_SIZE(vwifi_supported_rates);
-            wiphy->bands[band] = &nf_band_2ghz;
+    /* The control mutex stabilizes the list, RTNL excludes wiphy renames. */
+    rtnl_lock();
+    list_for_each_entry (vif, &vwifi->vif_list, list) {
+        if (!strcmp(wiphy_name(vif->wdev.wiphy), name)) {
+            found = vif;
             break;
-        case NL80211_BAND_5GHZ:
-            nf_band_5ghz.channels =
-                kmemdup(vwifi_supported_channels_5ghz,
-                        sizeof(vwifi_supported_channels_5ghz), GFP_KERNEL);
-            nf_band_5ghz.n_channels = ARRAY_SIZE(vwifi_supported_channels_5ghz);
-            nf_band_5ghz.bitrates =
-                kmemdup(vwifi_supported_rates + 4,
-                        (ARRAY_SIZE(vwifi_supported_rates) - 4) *
-                            sizeof(struct ieee80211_rate),
-                        GFP_KERNEL);
-            nf_band_5ghz.n_bitrates = ARRAY_SIZE(vwifi_supported_rates) - 4;
-            wiphy->bands[band] = &nf_band_5ghz;
-            break;
-        default:
-            continue;
         }
     }
+    rtnl_unlock();
+    return found;
+}
 
-    /* scan - if the device supports "scan", we need to define max_scan_ssids
-     * at least.
-     */
+static int vwifi_add_radio(const char *name, const u8 *addr)
+{
+    struct vwifi_bands *bands;
+    struct vwifi_vif *vif;
+    struct wiphy *wiphy;
+    int err;
+
+    if (vwifi_virtio_enabled)
+        return -EOPNOTSUPP;
+    if (!*name || strlen(name) > NL80211_WIPHY_NAME_MAXLEN ||
+        strchr(name, '/') || !is_valid_ether_addr(addr))
+        return -EINVAL;
+
+    if (vwifi_find_radio(name))
+        return -EEXIST;
+    list_for_each_entry (vif, &vwifi->vif_list, list) {
+        if (ether_addr_equal(vif->wdev.wiphy->perm_addr, addr))
+            return -EEXIST;
+    }
+
+    wiphy = wiphy_new_nm(&vwifi_cfg_ops, sizeof(*bands), name);
+    if (!wiphy)
+        return -ENOMEM;
+
+    ether_addr_copy(wiphy->perm_addr, addr);
+    wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
+                             BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_ADHOC);
+    bands = wiphy_priv(wiphy);
+    memcpy(bands->channels_2ghz, vwifi_supported_channels_2ghz,
+           sizeof(bands->channels_2ghz));
+    memcpy(bands->channels_5ghz, vwifi_supported_channels_5ghz,
+           sizeof(bands->channels_5ghz));
+    memcpy(bands->rates_2ghz, vwifi_supported_rates, sizeof(bands->rates_2ghz));
+    /* The first four rates are CCK, only available on 2.4 GHz. */
+    memcpy(bands->rates_5ghz, vwifi_supported_rates + 4,
+           sizeof(bands->rates_5ghz));
+    bands->band_2ghz.channels = bands->channels_2ghz;
+    bands->band_2ghz.n_channels = ARRAY_SIZE(bands->channels_2ghz);
+    bands->band_2ghz.bitrates = bands->rates_2ghz;
+    bands->band_2ghz.n_bitrates = ARRAY_SIZE(bands->rates_2ghz);
+    bands->band_5ghz.channels = bands->channels_5ghz;
+    bands->band_5ghz.n_channels = ARRAY_SIZE(bands->channels_5ghz);
+    bands->band_5ghz.bitrates = bands->rates_5ghz;
+    bands->band_5ghz.n_bitrates = ARRAY_SIZE(bands->rates_5ghz);
+    wiphy->bands[NL80211_BAND_2GHZ] = &bands->band_2ghz;
+    wiphy->bands[NL80211_BAND_5GHZ] = &bands->band_5ghz;
+
     wiphy->max_scan_ssids = MAX_PROBED_SSIDS;
     wiphy->max_scan_ie_len = IE_MAX_LEN;
-
-    /* Signal type
-     * CFG80211_SIGNAL_TYPE_UNSPEC allows us specify signal strength from 0 to
-     * 100. The reasonable value for CFG80211_SIGNAL_TYPE_MBM is -3000 to -10000
-     * (mBm).
-     */
     wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
-
     wiphy->flags |= WIPHY_FLAG_NETNS_OK | WIPHY_FLAG_HAVE_AP_SME;
-
     wiphy->cipher_suites = vwifi_cipher_suites;
     wiphy->n_cipher_suites = ARRAY_SIZE(vwifi_cipher_suites);
 
-    /* register wiphy, if everything ok - there should be another wireless
-     * device in system. use command: $ iw list
-     */
-    if (wiphy_register(wiphy) < 0) {
-        pr_info("couldn't register wiphy device\n");
-        goto error_wiphy_register;
-    }
+    err = wiphy_register(wiphy);
+    if (err)
+        goto free_wiphy;
 
-    return wiphy;
+    /* cfg80211 can silently fall back to a generated phyN name. */
+    rtnl_lock();
+    err = strcmp(wiphy_name(wiphy), name) ? -EINVAL : 0;
+    rtnl_unlock();
+    if (!err)
+        err = vwifi_interface_add(wiphy);
+    if (!err)
+        return 0;
 
-error_wiphy_register:
+    wiphy_unregister(wiphy);
+free_wiphy:
     wiphy_free(wiphy);
-    return NULL;
+    return err;
 }
 
 static void vwifi_virtio_scan_complete(struct timer_list *t)
@@ -3366,13 +3287,14 @@ static struct virtio_driver virtio_vwifi = {
 
 static int __init vwifi_init(void)
 {
-    int err;
+    int err = -ENOMEM;
 
-    vwifi = kmalloc(sizeof(struct vwifi_context), GFP_KERNEL);
-    if (!vwifi) {
-        pr_info("couldn't allocate space for vwifi_context\n");
+    if (station < 0)
+        return -EINVAL;
+
+    vwifi = kzalloc(sizeof(*vwifi), GFP_KERNEL);
+    if (!vwifi)
         return -ENOMEM;
-    }
 
     mutex_init(&vwifi->lock);
     INIT_LIST_HEAD(&vwifi->vif_list);
@@ -3380,37 +3302,42 @@ static int __init vwifi_init(void)
     INIT_LIST_HEAD(&vwifi->ibss_list);
     vwifi->denylist = kzalloc(MAX_DENYLIST_SIZE, GFP_KERNEL);
     if (!vwifi->denylist)
-        goto cfg80211_add;
+        goto free_radios;
 
     for (int i = 0; i < station; i++) {
-        struct wiphy *wiphy = vwifi_cfg80211_add();
-        if (!wiphy)
-            goto cfg80211_add;
-        if (!vwifi_interface_add(wiphy, i))
-            goto interface_add;
+        char name[VWIFI_WIPHY_NAME_LEN];
+        u8 addr[ETH_ALEN + 1] = {};
+
+        /* Preserve the original 00:76:77:30:00:00 ("\0vw0") addresses. */
+        snprintf(name, sizeof(name), VWIFI_WIPHY_PREFIX "%d", i);
+        if (snprintf((char *) addr + 1, ETH_ALEN, NDEV_NAME, i) >= ETH_ALEN) {
+            err = -EOVERFLOW;
+            goto free_radios;
+        }
+        err = vwifi_add_radio(name, addr);
+        if (err)
+            goto free_radios;
     }
 
     nl_sk = netlink_kernel_create(&init_net, NETLINK_USERSOCK, &nl_config);
     if (!nl_sk) {
         pr_info("Error creating netlink socket\n");
-        goto cfg80211_add;
+        err = -EADDRINUSE;
+        goto free_radios;
     }
 
     err = register_virtio_driver(&virtio_vwifi);
     if (err)
-        goto err_register_virtio_driver;
+        goto release_netlink;
 
     vwifi->state = VWIFI_READY;
-
     return 0;
 
-err_register_virtio_driver:
-interface_add:
-    /* FIXME: check for resource deallocation */
-cfg80211_add:
+release_netlink:
+    netlink_kernel_release(nl_sk);
+free_radios:
     vwifi_free();
-
-    return -1;
+    return err;
 }
 
 static void __exit vwifi_exit(void)
@@ -3418,8 +3345,8 @@ static void __exit vwifi_exit(void)
     vwifi->state = VWIFI_SHUTDOWN;
 
     unregister_virtio_driver(&virtio_vwifi);
-    vwifi_free();
     netlink_kernel_release(nl_sk);
+    vwifi_free();
 }
 
 module_init(vwifi_init);
