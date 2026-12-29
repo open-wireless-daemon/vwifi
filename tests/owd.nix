@@ -45,7 +45,7 @@ let
         qemu.networkingOptions = lib.mkForce [ "-nic none" ];
         vlans = lib.mkForce [];
       };
-      environment.systemPackages = [ owd peers pkgs.iw ];
+      environment.systemPackages = [ owd peers pkgs.iw pkgs.dnsmasq ];
       environment.etc."p2p-python".source = pkgs.writeShellScript "p2p-python" ''
         export PYTHONPATH=${pkgs.python312Packages.dbus-python}/${pkgs.python312.sitePackages}
         exec ${pkgs.python312}/bin/python3 "$@"
@@ -75,6 +75,7 @@ let
       ./scans.py
       ./measurement.py
       ./ap.py
+      ./dhcp.py
     ] + ''
       # systemctl stop can succeed even when the daemon crashes on exit.
       machine.fail("journalctl -b -u owd -u owd-adhoc | grep -E 'Aborting .signal|Failed with result'")

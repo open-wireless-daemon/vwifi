@@ -2950,7 +2950,6 @@ static struct vwifi_vif *vwifi_alloc_netdev(struct wiphy *wiphy,
     vif->wdev.netdev = ndev;
     ndev->ieee80211_ptr = &vif->wdev;
     ndev->netdev_ops = &vwifi_ndev_ops;
-    ndev->features |= NETIF_F_HW_CSUM;
     dev_net_set(ndev, wiphy_net(wiphy));
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
     eth_hw_addr_set(ndev, addr);

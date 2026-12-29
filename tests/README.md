@@ -28,6 +28,10 @@ the kernel's BSSID, frequency, port authorization and traffic before and
 after a firmware roam. It also covers a stalled handshake, an AP kick,
 AP shutdown, radio removal during a scan and hidden SSID discovery.
 
+The [DHCP test](dhcp.py) uses dnsmasq to broadcast an offer from a UDP
+socket. OWD checks the checksum on its packet socket, installs the lease
+and can then ping the AP in a separate network namespace.
+
 The [scan tests](scans.py) check that a requested scan finds a saved
 hidden network alongside a visible one. OWD enrolls with the visible
 network using a WPS PIN, then starts its own AP and scans for neighbors
