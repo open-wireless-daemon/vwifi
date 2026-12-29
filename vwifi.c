@@ -47,14 +47,10 @@ MODULE_DESCRIPTION("virtual cfg80211 driver");
  * on to upper layers.
  */
 static const u32 vwifi_cipher_suites[] = {
-    WLAN_CIPHER_SUITE_WEP40,
-    WLAN_CIPHER_SUITE_WEP104,
-    WLAN_CIPHER_SUITE_TKIP,
-    WLAN_CIPHER_SUITE_CCMP,
-    WLAN_CIPHER_SUITE_AES_CMAC,
-    WLAN_CIPHER_SUITE_BIP_GMAC_128,
-    WLAN_CIPHER_SUITE_BIP_GMAC_256,
-    WLAN_CIPHER_SUITE_BIP_CMAC_256,
+    WLAN_CIPHER_SUITE_WEP40,        WLAN_CIPHER_SUITE_WEP104,
+    WLAN_CIPHER_SUITE_TKIP,         WLAN_CIPHER_SUITE_CCMP,
+    WLAN_CIPHER_SUITE_AES_CMAC,     WLAN_CIPHER_SUITE_BIP_GMAC_128,
+    WLAN_CIPHER_SUITE_BIP_GMAC_256, WLAN_CIPHER_SUITE_BIP_CMAC_256,
 };
 
 /* The creating namespace owns the radios in a group for their entire
@@ -2334,23 +2330,26 @@ static struct cfg80211_ops vwifi_cfg_ops = {
 };
 
 /* Macro for defining 2GHZ channel array */
-#define CHAN_2GHZ(channel, freq)                          \
-    {                                                     \
-        .band = NL80211_BAND_2GHZ, .hw_value = (channel), \
-        .center_freq = (freq),                            \
+#define CHAN_2GHZ(channel, freq)   \
+    {                              \
+        .band = NL80211_BAND_2GHZ, \
+        .hw_value = (channel),     \
+        .center_freq = (freq),     \
     }
 
 /* Macro for defining 5GHZ channel array */
-#define CHAN_5GHZ(channel)                                \
-    {                                                     \
-        .band = NL80211_BAND_5GHZ, .hw_value = (channel), \
-        .center_freq = 5000 + (5 * (channel)),            \
+#define CHAN_5GHZ(channel)                     \
+    {                                          \
+        .band = NL80211_BAND_5GHZ,             \
+        .hw_value = (channel),                 \
+        .center_freq = 5000 + (5 * (channel)), \
     }
 
 /* Macro for defining rate table */
-#define RATE_ENT(_rate, _hw_value)                   \
-    {                                                \
-        .bitrate = (_rate), .hw_value = (_hw_value), \
+#define RATE_ENT(_rate, _hw_value) \
+    {                              \
+        .bitrate = (_rate),        \
+        .hw_value = (_hw_value),   \
     }
 
 /* Array of "supported" channels in 2GHz band. It is required for wiphy. */
