@@ -28,6 +28,11 @@ the kernel's BSSID, frequency, port authorization and traffic before and
 after a firmware roam. It also covers a stalled handshake, an AP kick,
 AP shutdown, radio removal during a scan and hidden SSID discovery.
 
+The [PSK offload test](psk.py) lets the station driver handle EAPOL with
+the PMK supplied by OWD. It checks pairwise and group rekeys, a firmware
+roam to another hostapd AP, port authorization events and traffic. Dropping
+the station's EAPOL replies must cause a connection timeout on both APs.
+
 A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
 The test toggles the Hotspot 2.0 DGAF Disable bit in the beacon and checks
@@ -203,6 +208,11 @@ or repeated options cause the command to fail.
 
 - `features=fw_roam` advertises firmware roaming and enables `roam` on
   this radio. Other radios in the same group keep their own settings.
+- `features=psk_offload` advertises station four-way handshake offload.
+  Use WPA2-PSK with CCMP and management frame protection disabled. The
+  driver verifies the AP's EAPOL-Key messages, unwraps the group key and
+  installs simulated pairwise and group keys. Data frames remain plaintext.
+  Combine with `fw_roam` to repeat the handshake on a second AP.
 - `iftype_disable` accepts `station`, `ap`, `adhoc`, `p2p_device`, `p2p_client`, `p2p_go`
   and `mesh_point`. Disabling an unsupported mode has no effect. The
   initial interface uses the first remaining mode in the order station,
@@ -225,9 +235,11 @@ echo 'roam vw_phy1 00:76:77:32:00:00 2000' > "$ctl"
 echo 'disconnect vw_phy1 3' > "$ctl"
 ```
 
-The roam event goes to the station immediately. The delay controls when
-hostapd learns about the new station and starts its handshake. Omit the delay
-or use `0` for immediate notification, or use `-1` to suppress it entirely.
+The delay controls when hostapd learns about the new station and starts
+its handshake. Omit the delay or use `0` for immediate notification, or
+use `-1` to suppress it entirely. Normally the roam event goes to the
+station immediately. With PSK offload the driver waits for hostapd to
+authorize the station before reporting a successful connection or roam.
 
 An all-frame drop (`filter SRC_PHY DST_PHY 0 -1`) also affects discovery and
 association. Dropping AP-to-station traffic hides new beacons and probe

@@ -30,7 +30,7 @@ let
   };
   test = pkgs.testers.runNixOSTest {
     name = "vwifi-owd-${series}";
-    globalTimeout = 180;
+    globalTimeout = 240;
     nodes.machine = {
       boot.kernelPackages = pkgs.linuxPackagesFor kernel;
       environment.etc."vwifi.ko".source = "${module}/vwifi.ko";
@@ -67,6 +67,7 @@ let
       ./owd.py
       ./namespaces.py
       ./adhoc.py
+      ./psk.py
       ./owe.py
       ./sae.py
       ./reassoc.py
