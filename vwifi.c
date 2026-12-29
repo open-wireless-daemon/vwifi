@@ -161,6 +161,10 @@ struct vwifi_vif {
             bool privacy;
             bool hidden_ssid;
             size_t beacon_head_ie_len;
+            bool probe_template;
+            size_t probe_extra_len, probe_ie_len;
+            u8 probe_extra[IE_MAX_LEN];
+            u8 probe_ie[2 * IE_MAX_LEN + 2 + IEEE80211_MAX_SSID_LEN];
             struct list_head ap_list;
             /* beacon interval in us */
             u64 beacon_int;
@@ -678,7 +682,42 @@ static void vwifi_remove_signals(struct vwifi_vif *vif)
     }
 }
 
-/* Preserve the other half of the template on partial beacon updates. */
+/* Without a complete Probe Response template, use the beacon as the base.
+ * Replace all fragments of a matching element, distinguishing vendor IEs
+ * by OUI and type (e.g. WPS must not replace WPA or WMM).
+ */
+static void vwifi_build_probe(struct vwifi_vif *vif)
+{
+    const struct element *elem;
+    u8 *pos = vif->probe_ie;
+
+    *pos++ = WLAN_EID_SSID;
+    *pos++ = vif->ssid_len;
+    memcpy(pos, vif->ssid, vif->ssid_len);
+    pos += vif->ssid_len;
+    for_each_element(elem, vif->beacon_ie, vif->beacon_ie_len)
+    {
+        size_t match = 0;
+
+        if (elem->id == WLAN_EID_SSID)
+            continue;
+        if (elem->id == WLAN_EID_VENDOR_SPECIFIC)
+            match = 4;
+        else if (elem->id == WLAN_EID_EXTENSION)
+            match = 1;
+        if (elem->datalen >= match &&
+            cfg80211_find_elem_match(elem->id, vif->probe_extra,
+                                     vif->probe_extra_len, elem->data, match,
+                                     0))
+            continue;
+        memcpy(pos, elem, sizeof(*elem) + elem->datalen);
+        pos += sizeof(*elem) + elem->datalen;
+    }
+    memcpy(pos, vif->probe_extra, vif->probe_extra_len);
+    vif->probe_ie_len = pos - vif->probe_ie + vif->probe_extra_len;
+}
+
+/* Preserve omitted components on partial beacon updates. */
 static int vwifi_set_beacon(struct vwifi_vif *vif,
                             const struct cfg80211_beacon_data *beacon)
 {
@@ -698,6 +737,27 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
     if (head > IE_MAX_LEN || tail > IE_MAX_LEN - head)
         return -EMSGSIZE;
 
+    /* hostapd may supply both forms. The complete template already
+     * contains the extra IEs, including the probe-specific WPS attributes.
+     */
+    if (beacon->probe_resp) {
+        if (beacon->probe_resp_len < offset)
+            return -EINVAL;
+        if (beacon->probe_resp_len - offset > sizeof(vif->probe_ie))
+            return -EMSGSIZE;
+        vif->probe_template = true;
+        vif->probe_ie_len = beacon->probe_resp_len - offset;
+        memcpy(vif->probe_ie, beacon->probe_resp + offset, vif->probe_ie_len);
+    } else if (beacon->proberesp_ies || !vif->ap_enabled) {
+        if (beacon->proberesp_ies_len > sizeof(vif->probe_extra))
+            return -EMSGSIZE;
+        vif->probe_template = false;
+        vif->probe_extra_len = beacon->proberesp_ies_len;
+        if (vif->probe_extra_len)
+            memcpy(vif->probe_extra, beacon->proberesp_ies,
+                   vif->probe_extra_len);
+    }
+
     if (beacon->tail)
         memcpy(vif->beacon_ie + head, beacon->tail, tail);
     else if (tail)
@@ -708,6 +768,8 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
 
     vif->beacon_head_ie_len = head;
     vif->beacon_ie_len = head + tail;
+    if (!vif->probe_template)
+        vwifi_build_probe(vif);
     return 0;
 }
 
@@ -742,7 +804,6 @@ static struct cfg80211_bss *vwifi_report_ap(struct vwifi_vif *sta,
     u16 capability = WLAN_CAPABILITY_ESS;
     const u8 *ies = ap->beacon_ie;
     size_t len = ap->beacon_ie_len;
-    u8 response[IE_MAX_LEN + IEEE80211_MAX_SSID_LEN];
 
     if (!data.chan || (data.chan->flags & IEEE80211_CHAN_DISABLED) ||
         vwifi_blocked(ap, sta))
@@ -754,21 +815,9 @@ static struct cfg80211_bss *vwifi_report_ap(struct vwifi_vif *sta,
     if (ap->privacy)
         capability |= WLAN_CAPABILITY_PRIVACY;
 
-    if (ap->hidden_ssid && probe) {
-        const u8 *ssid = cfg80211_find_ie(WLAN_EID_SSID, ies, len);
-        size_t offset, remaining;
-
-        if (!ssid)
-            return NULL;
-        offset = ssid - ies + 2;
-        remaining = len - offset - ssid[1];
-        memcpy(response, ies, offset);
-        response[offset - 1] = ap->ssid_len;
-        memcpy(response + offset, ap->ssid, ap->ssid_len);
-        memcpy(response + offset + ap->ssid_len, ies + offset + ssid[1],
-               remaining);
-        ies = response;
-        len = offset + ap->ssid_len + remaining;
+    if (probe) {
+        ies = ap->probe_ie;
+        len = ap->probe_ie_len;
     }
 
     return cfg80211_inform_bss_data(
@@ -1868,12 +1917,12 @@ static int vwifi_start_ap(struct wiphy *wiphy,
     if (!settings->ssid || !settings->chandef.chan)
         return -EINVAL;
 
+    vif->ssid_len = settings->ssid_len;
+    memcpy(vif->ssid, settings->ssid, settings->ssid_len);
     err = vwifi_set_beacon(vif, &settings->beacon);
     if (err)
         return err;
 
-    vif->ssid_len = settings->ssid_len;
-    memcpy(vif->ssid, settings->ssid, settings->ssid_len);
     ether_addr_copy(vif->bssid, ndev->dev_addr);
     vif->privacy = settings->privacy;
     vif->ap_control_port = settings->crypto.control_port;
@@ -2648,6 +2697,9 @@ static int vwifi_add_radio(struct net *net,
     wiphy->max_scan_ie_len = IE_MAX_LEN;
     wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
     wiphy->flags |= WIPHY_FLAG_NETNS_OK | WIPHY_FLAG_HAVE_AP_SME;
+    wiphy->flags |= WIPHY_FLAG_AP_PROBE_RESP_OFFLOAD;
+    wiphy->probe_resp_offload = NL80211_PROBE_RESP_OFFLOAD_SUPPORT_WPS |
+                                NL80211_PROBE_RESP_OFFLOAD_SUPPORT_WPS2;
     if (fw_roam)
         wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
     wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);

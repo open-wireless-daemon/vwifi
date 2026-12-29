@@ -172,6 +172,46 @@ vht_oper_centr_freq_seg0_idx=42""")
         machine.succeed("iw dev vw1 ibss leave")
         control("del ibss-peer")
 
+    with subtest("Report WPS Probe Response elements and live registrar updates"):
+        control("add wps-ap 02:00:00:00:00:24")
+        machine.succeed("""cat >/tmp/wps.conf <<EOF
+interface=vw1
+driver=nl80211
+ctrl_interface=/run/hostapd
+hw_mode=g
+channel=1
+ssid=vwifi-wps
+wpa=2
+wpa_passphrase=test-passphrase
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+eap_server=1
+wps_state=2
+config_methods=virtual_push_button
+EOF""")
+        machine.succeed("systemd-run --unit=wps hostapd /tmp/wps.conf")
+        wait("journalctl -u wps | grep AP-ENABLED")
+        scan = "iw dev vw0 scan freq 2412 flush"
+        # cfg80211 prefers cached Probe Responses, so check beacons first.
+        beacon = machine.succeed(f"{scan} passive")
+        assert "WPS:" in beacon and "Response Type:" not in beacon, beacon
+        control("filter test-radio wps-ap 0 -1")
+        blocked = machine.succeed(scan)
+        assert "WPS:" in blocked and "Response Type:" not in blocked, blocked
+        control("filter test-radio wps-ap 0 0")
+        probe = machine.succeed(scan)
+        assert probe.count("WPS:") == 1 and "Response Type: 3 (AP)" in probe, probe
+        assert "Selected Registrar: 0x1" not in probe, probe
+        machine.succeed("hostapd_cli -i vw1 wps_pbc | grep OK")
+        active = machine.succeed(scan)
+        assert active.count("WPS:") == 1 and "Response Type: 3 (AP)" in active, active
+        assert "Selected Registrar: 0x1" in active and "Device Password ID: 4 " in active, active
+        machine.succeed("hostapd_cli -i vw1 wps_cancel | grep OK")
+        cancelled = machine.succeed(scan)
+        assert "Response Type: 3 (AP)" in cancelled and "Selected Registrar: 0x1" not in cancelled, cancelled
+        machine.succeed("systemctl stop wps")
+        control("del wps-ap")
+
     with subtest("Discover a hidden BSS only on its channel with a directed scan"):
         control("add test-ap 02:00:00:00:00:22")
         machine.succeed("""cat >/tmp/hidden.conf <<EOF
@@ -224,5 +264,5 @@ EOF""")
         machine.succeed("rmmod vwifi")
         machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
 except Exception:
-    print(machine.execute("journalctl -b -u owd -u ap0 -u ap2 -u ap3 -u hidden --no-pager; iw dev; dmesg | tail -60")[1])
+    print(machine.execute("journalctl -b -u owd -u ap0 -u ap2 -u ap3 -u wps -u hidden --no-pager; iw dev; dmesg | tail -60")[1])
     raise
