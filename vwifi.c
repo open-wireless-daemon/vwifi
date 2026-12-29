@@ -2878,32 +2878,14 @@ static int vwifi_get_station(struct wiphy *wiphy,
     sinfo->rx_bytes = vif->stats.rx_bytes;
     sinfo->inactive_time = jiffies_to_msecs(jiffies - sta->active_time);
     spin_unlock_bh(&vif_list_lock);
-    /*
-     * Using 802.11n (HT) as the PHY, configure as follows:
-     *
-     * Modulation: 64-QAM
-     * Data Bandwidth: 20MHz
-     * Number of Spatial Streams: 4
-     *
-     * According to the 802.11n (HT) modulation table, we have:
-     *
-     * Number of Data Subcarriers: 52
-     * Number of Coded Bits per Subcarrier per Stream: 6
-     * Coding: 5/6
-     * OFDM Symbol Duration: 3.2 µs
-     * Guard Interval Duration: 0.8 µs
-     * Thus, the data rate is 260 Mbps.
-     * MCS table, Data Rate Formula :
-     * https://semfionetworks.com/blog/mcs-table-updated-with-80211ax-data-rates/
-     * IEEE 802.11n : https://zh.wikipedia.org/zh-tw/IEEE_802.11n
-     */
+    /* HT20 MCS 15, two spatial streams with long GI, 130 Mbps. */
     sinfo->rxrate.flags |= RATE_INFO_FLAGS_MCS;
-    sinfo->rxrate.mcs = 31;
+    sinfo->rxrate.mcs = 15;
     sinfo->rxrate.bw = RATE_INFO_BW_20;
     sinfo->rxrate.n_bonded_ch = 1;
 
     sinfo->txrate.flags |= RATE_INFO_FLAGS_MCS;
-    sinfo->txrate.mcs = 31;
+    sinfo->txrate.mcs = 15;
     sinfo->txrate.bw = RATE_INFO_BW_20;
     sinfo->txrate.n_bonded_ch = 1;
     return 0;
@@ -4113,8 +4095,8 @@ struct vwifi_bands {
     struct ieee80211_rate rates_5ghz[ARRAY_SIZE(vwifi_supported_rates) - 4];
 };
 
-/* Match the four spatial streams reported by get_station(). Regulatory
- * channel flags still determine where HT40 and VHT80 are usable.
+/* Use two spatial streams for HT and VHT. Scan clients use the advertised
+ * MCS sets to estimate throughput when ranking candidate access points.
  */
 static const struct ieee80211_sta_ht_cap vwifi_ht_cap = {
     .ht_supported = true,
@@ -4123,7 +4105,7 @@ static const struct ieee80211_sta_ht_cap vwifi_ht_cap = {
     .ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K,
     .mcs =
         {
-            .rx_mask = {0xff, 0xff, 0xff, 0xff},
+            .rx_mask = {0xff, 0xff},
             .tx_params = IEEE80211_HT_MCS_TX_DEFINED,
         },
 };
@@ -4133,9 +4115,9 @@ static const struct ieee80211_sta_vht_cap vwifi_vht_cap = {
     .cap = IEEE80211_VHT_CAP_SHORT_GI_80,
     .vht_mcs =
         {
-            /* MCS 0-9 for NSS 1-4, NSS 5-8 unsupported. */
-            .rx_mcs_map = cpu_to_le16(0xffaa),
-            .tx_mcs_map = cpu_to_le16(0xffaa),
+            /* MCS 0-9 for NSS 1-2, NSS 3-8 unsupported. */
+            .rx_mcs_map = cpu_to_le16(0xfffa),
+            .tx_mcs_map = cpu_to_le16(0xfffa),
         },
 };
 

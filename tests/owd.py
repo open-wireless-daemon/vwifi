@@ -83,6 +83,11 @@ vht_oper_centr_freq_seg0_idx=42""")
         control("signal vw_phy1 vw_phy0 -75")
         control("signal vw_phy1 vw_phy2 -35")
         machine.succeed("ip link set vw1 up")
+        # OWD uses the advertised stream count to rank candidate APs.
+        caps = machine.succeed("iw phy vw_phy1 info")
+        assert caps.count("HT TX/RX MCS rate indexes supported: 0-15") == 2, caps
+        assert caps.count("2 streams: MCS 0-9") == 2, caps
+        assert caps.count("3 streams: not supported") == 2, caps
         ht = machine.succeed("iw dev vw1 scan freq 2437 flush")
         assert "HT capabilities:" in ht and "VHT capabilities:" not in ht, ht
         vht = machine.succeed("iw dev vw1 scan freq 5180 flush")
@@ -96,7 +101,8 @@ vht_oper_centr_freq_seg0_idx=42""")
         machine.succeed("timeout 20 iwctl --passphrase test-passphrase station vw1 connect vwifi-test")
         machine.succeed("ip addr add 192.0.2.10/24 dev vw1")
         connected(2, ap2, 5180)
-        machine.succeed("iw dev vw1 link | grep -- '-35 dBm'")
+        machine.succeed("iw dev vw1 link | grep -- '-35 dBm'",
+                        "iw dev vw1 link | grep 'MCS 15'")
         machine.succeed("iwctl known-networks vwifi-test set-property AutoConnect no")
 
     with subtest("Drop and delay only IPv4 from the station"):
