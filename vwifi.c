@@ -47,6 +47,7 @@ static const char *const vwifi_iftype_names[] = {
     [NL80211_IFTYPE_STATION] = "station",
     [NL80211_IFTYPE_AP] = "ap",
     [NL80211_IFTYPE_ADHOC] = "adhoc",
+    [NL80211_IFTYPE_P2P_DEVICE] = "p2p_device",
     [NL80211_IFTYPE_P2P_CLIENT] = "p2p_client",
     [NL80211_IFTYPE_P2P_GO] = "p2p_go",
     [NL80211_IFTYPE_MESH_POINT] = "mesh_point",
@@ -127,6 +128,8 @@ enum sme_state { SME_DISCONNECTED, SME_CONNECTING, SME_CONNECTED };
 struct vwifi_vif {
     struct wireless_dev wdev;
     struct vwifi_mgmt mgmt;
+    struct vwifi_vif *radio;
+    bool removing;
     struct vwifi_group *group;
     struct net_device *ndev;
     struct net_device_stats stats;
@@ -453,18 +456,32 @@ static inline struct vwifi_vif *wdev_get_vwifi_vif(struct wireless_dev *wdev)
     return container_of(wdev, struct vwifi_vif, wdev);
 }
 
-/* helper function to retrieve vif from wiphy */
+/* Only the primary interface owns the radio and appears on vwifi_radios.
+ * RTNL stabilizes the wdev list during creation and deletion.
+ */
 static struct vwifi_vif *wiphy_get_vwifi_vif(struct wiphy *wiphy)
 {
     struct wireless_dev *wdev;
-    struct vwifi_vif *vif = NULL;
 
     list_for_each_entry (wdev, &wiphy->wdev_list, list) {
-        vif = container_of(wdev, struct vwifi_vif, wdev);
-        break; /* Assuming only one virtual interface is present */
-    }
+        struct vwifi_vif *vif = wdev_get_vwifi_vif(wdev);
 
-    return vif;
+        if (vif == vif->radio)
+            return vif;
+    }
+    return NULL;
+}
+
+static bool vwifi_is_client(struct vwifi_vif *vif)
+{
+    return vif->wdev.iftype == NL80211_IFTYPE_STATION ||
+           vif->wdev.iftype == NL80211_IFTYPE_P2P_CLIENT;
+}
+
+static bool vwifi_is_ap(struct vwifi_vif *vif)
+{
+    return vif->wdev.iftype == NL80211_IFTYPE_AP ||
+           vif->wdev.iftype == NL80211_IFTYPE_P2P_GO;
 }
 
 /* Since 7.1 cfg80211 uses wireless_dev for station and key operations. */
@@ -555,7 +572,8 @@ static struct vwifi_signal_override *vwifi_find_signal(struct vwifi_vif *sta,
 
 static int vwifi_signal(struct vwifi_vif *sta, struct vwifi_vif *ap)
 {
-    struct vwifi_signal_override *entry = vwifi_find_signal(sta, ap);
+    struct vwifi_signal_override *entry =
+        vwifi_find_signal(sta->radio, ap->radio);
 
     return entry ? entry->dbm : -50;
 }
@@ -1432,6 +1450,8 @@ static int vwifi_frame_delay(struct vwifi_vif *src,
     struct vwifi_filter *rule;
     int delay = 0;
 
+    src = src->radio;
+    dst = dst->radio;
     /* A specific EtherType takes precedence over a wildcard. */
     list_for_each_entry (rule, &src->group->filters, list) {
         if (rule->src != src || rule->dst != dst)
@@ -1467,6 +1487,8 @@ static bool vwifi_mgmt_blocked(struct vwifi_vif *src,
 {
     struct vwifi_mgmt_filter *rule;
 
+    src = src->radio;
+    dst = dst->radio;
     if (vwifi_blocked(src, dst))
         return true;
 
@@ -1568,8 +1590,7 @@ static void vwifi_rx(struct vwifi_vif *src,
     /* Relay unicast between stations. Group traffic also goes up the AP
      * stack. EAPOL terminates at the authenticator, even for a group DA.
      */
-    if (dst->wdev.iftype == NL80211_IFTYPE_AP &&
-        eth->h_proto != htons(ETH_P_PAE) &&
+    if (vwifi_is_ap(dst) && eth->h_proto != htons(ETH_P_PAE) &&
         !ether_addr_equal(eth->h_dest, dst->ndev->dev_addr)) {
         vwifi_ap_tx(dst, src, skb);
         if (!is_multicast_ether_addr(eth->h_dest)) {
@@ -1653,16 +1674,14 @@ static bool vwifi_send(struct vwifi_vif *src,
                        struct sk_buff *skb)
 {
     const struct ethhdr *eth = (const struct ethhdr *) skb->data;
-    struct vwifi_vif *sta =
-        src->wdev.iftype == NL80211_IFTYPE_STATION ? src : dst;
+    struct vwifi_vif *sta = vwifi_is_client(src) ? src : dst;
     struct sk_buff *copy;
     int delay;
 
     if (src->group != dst->group || !netif_running(dst->ndev) ||
         denylist_check(dst, src))
         return false;
-    if (sta->wdev.iftype == NL80211_IFTYPE_STATION &&
-        eth->h_proto != htons(ETH_P_PAE) &&
+    if (vwifi_is_client(sta) && eth->h_proto != htons(ETH_P_PAE) &&
         (!sta->sta_authorized || !sta->ap_authorized))
         return false;
 
@@ -1731,10 +1750,12 @@ static netdev_tx_t vwifi_ndo_start_xmit(struct sk_buff *skb,
 
     switch (vif->wdev.iftype) {
     case NL80211_IFTYPE_STATION:
+    case NL80211_IFTYPE_P2P_CLIENT:
         if (vif->ap && vif->ap->ap_enabled)
             sent = vwifi_send(vif, vif->ap, skb);
         break;
     case NL80211_IFTYPE_AP:
+    case NL80211_IFTYPE_P2P_GO:
         if (vif->ap_enabled)
             sent = vwifi_ap_tx(vif, NULL, skb);
         break;
@@ -2078,7 +2099,7 @@ static int vwifi_connect(struct wiphy *wiphy,
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
 
-    if (vif->wdev.iftype != NL80211_IFTYPE_STATION)
+    if (!vwifi_is_client(vif))
         return -EINVAL;
     if (!READ_ONCE(vwifi_virtio_enabled))
         return vwifi_local_connect(vif, sme);
@@ -2125,8 +2146,7 @@ static int vwifi_disconnect(struct wiphy *wiphy,
         return -EINVAL;
     }
 
-    /* hostapd checks for overlapping BSSes before starting an HT40 AP. */
-    if (vif->ap_enabled) {
+    if (vwifi_is_ap(vif)) {
         mutex_unlock(&vif->lock);
         return -EPERM;
     }
@@ -2146,7 +2166,7 @@ static struct vwifi_vif *vwifi_lookup_sta(struct vwifi_vif *vif, const u8 *mac)
 {
     struct vwifi_vif *sta;
 
-    if (vif->wdev.iftype == NL80211_IFTYPE_STATION)
+    if (vwifi_is_client(vif))
         return vif->ap && ether_addr_equal(vif->bssid, mac) ? vif : NULL;
     if (vif->ap_enabled) {
         list_for_each_entry (sta, &vif->bss_list, bss_list)
@@ -2272,7 +2292,7 @@ static int vwifi_del_station(struct wiphy *wiphy,
     struct vwifi_vif *sta, *tmp;
     int ret = params->mac ? -ENOENT : 0;
 
-    if (vif->wdev.iftype != NL80211_IFTYPE_AP || vwifi_virtio_enabled)
+    if (!vwifi_is_ap(vif) || vwifi_virtio_enabled)
         return -EOPNOTSUPP;
 
     spin_lock_bh(&vif_list_lock);
@@ -2288,38 +2308,16 @@ static int vwifi_del_station(struct wiphy *wiphy,
 
 static void vwifi_virtio_scan_complete(struct timer_list *t);
 
-/* Prefer station mode unless it was disabled for this radio. */
-static int vwifi_interface_add(struct wiphy *wiphy, struct vwifi_group *group)
+static void vwifi_init_vif(struct vwifi_vif *vif,
+                           struct wiphy *wiphy,
+                           struct vwifi_group *group,
+                           struct vwifi_vif *radio,
+                           enum nl80211_iftype type)
 {
-    struct net_device *ndev;
-    struct vwifi_vif *vif;
-    int err;
-
-    ndev = alloc_netdev(sizeof(*vif), NDEV_NAME, NET_NAME_ENUM, ether_setup);
-    if (!ndev)
-        return -ENOMEM;
-
-    vif = ndev_get_vwifi_vif(ndev);
-    vif->ndev = ndev;
     vif->group = group;
+    vif->radio = radio ?: vif;
     vif->wdev.wiphy = wiphy;
-    vif->wdev.netdev = ndev;
-    if (wiphy->interface_modes & BIT(NL80211_IFTYPE_STATION))
-        vif->wdev.iftype = NL80211_IFTYPE_STATION;
-    else if (wiphy->interface_modes & BIT(NL80211_IFTYPE_AP))
-        vif->wdev.iftype = NL80211_IFTYPE_AP;
-    else
-        vif->wdev.iftype = NL80211_IFTYPE_ADHOC;
-    ndev->ieee80211_ptr = &vif->wdev;
-    ndev->netdev_ops = &vwifi_ndev_ops;
-    ndev->features |= NETIF_F_HW_CSUM;
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
-    eth_hw_addr_set(ndev, wiphy->perm_addr);
-#else
-    ether_addr_copy(ndev->dev_addr, wiphy->perm_addr);
-#endif
-
+    vif->wdev.iftype = type;
     /* All callbacks must be ready before registration publishes the vif. */
     mutex_init(&vif->lock);
     mutex_init(&vif->bss_sta_table_lock);
@@ -2337,14 +2335,64 @@ static int vwifi_interface_add(struct wiphy *wiphy, struct vwifi_group *group)
     INIT_DELAYED_WORK(&vif->roam_work, vwifi_roam_work);
     INIT_WORK(&vif->cqm_work, vwifi_cqm_work);
     vwifi_mgmt_init(&vif->mgmt, vif, &vif->wdev);
+}
+
+static struct vwifi_vif *vwifi_alloc_netdev(struct wiphy *wiphy,
+                                            struct vwifi_group *group,
+                                            struct vwifi_vif *radio,
+                                            const char *name,
+                                            u8 assign_type,
+                                            enum nl80211_iftype type,
+                                            const u8 *addr)
+{
+    struct net_device *ndev;
+    struct vwifi_vif *vif;
+
+    ndev = alloc_netdev(sizeof(*vif), name, assign_type, ether_setup);
+    if (!ndev)
+        return NULL;
+    vif = ndev_get_vwifi_vif(ndev);
+    vif->ndev = ndev;
+    vif->wdev.netdev = ndev;
+    ndev->ieee80211_ptr = &vif->wdev;
+    ndev->netdev_ops = &vwifi_ndev_ops;
+    ndev->features |= NETIF_F_HW_CSUM;
+    dev_net_set(ndev, wiphy_net(wiphy));
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+    eth_hw_addr_set(ndev, addr);
+#else
+    ether_addr_copy(ndev->dev_addr, addr);
+#endif
+    vwifi_init_vif(vif, wiphy, group, radio, type);
+    return vif;
+}
+
+/* Prefer station mode unless it was disabled for this radio. */
+static int vwifi_interface_add(struct wiphy *wiphy, struct vwifi_group *group)
+{
+    struct vwifi_vif *vif;
+    enum nl80211_iftype type;
+    int err;
+
+    if (wiphy->interface_modes & BIT(NL80211_IFTYPE_STATION))
+        type = NL80211_IFTYPE_STATION;
+    else if (wiphy->interface_modes & BIT(NL80211_IFTYPE_AP))
+        type = NL80211_IFTYPE_AP;
+    else
+        type = NL80211_IFTYPE_ADHOC;
 
     rtnl_lock();
-    dev_net_set(ndev, wiphy_net(wiphy));
-    err = register_netdevice(ndev);
+    vif = vwifi_alloc_netdev(wiphy, group, NULL, NDEV_NAME, NET_NAME_ENUM, type,
+                             wiphy->perm_addr);
+    if (!vif) {
+        rtnl_unlock();
+        return -ENOMEM;
+    }
+    err = register_netdevice(vif->ndev);
     rtnl_unlock();
     if (err) {
         vwifi_mgmt_deinit(&vif->mgmt);
-        free_netdev(ndev);
+        free_netdev(vif->ndev);
         return err;
     }
 
@@ -2354,13 +2402,110 @@ static int vwifi_interface_add(struct wiphy *wiphy, struct vwifi_group *group)
     return 0;
 }
 
+static bool vwifi_group_type(enum nl80211_iftype type)
+{
+    return type == NL80211_IFTYPE_P2P_CLIENT || type == NL80211_IFTYPE_P2P_GO;
+}
+
+static struct wireless_dev *vwifi_add_virtual_intf(struct wiphy *wiphy,
+                                                   const char *name,
+                                                   unsigned char assign_type,
+                                                   enum nl80211_iftype type,
+                                                   struct vif_params *params)
+{
+    struct vwifi_vif *radio = wiphy_get_vwifi_vif(wiphy);
+    struct vwifi_vif *vif;
+    struct wireless_dev *wdev;
+    u8 addr[ETH_ALEN];
+    int err;
+
+    if (!radio || radio->removing)
+        return ERR_PTR(-ENODEV);
+    if (READ_ONCE(vwifi_virtio_enabled) ||
+        (type != NL80211_IFTYPE_P2P_DEVICE && !vwifi_group_type(type)))
+        return ERR_PTR(-EOPNOTSUPP);
+
+    list_for_each_entry (wdev, &wiphy->wdev_list, list) {
+        if (wdev->iftype == type ||
+            (vwifi_group_type(type) && vwifi_group_type(wdev->iftype)))
+            return ERR_PTR(-EBUSY);
+    }
+    if (is_valid_ether_addr(params->macaddr))
+        ether_addr_copy(addr, params->macaddr);
+    else if (type == NL80211_IFTYPE_P2P_DEVICE)
+        ether_addr_copy(addr, wiphy->perm_addr);
+    else
+        eth_random_addr(addr);
+
+    /* A P2P Device has no Ethernet interface. nl80211 registers the wdev
+     * after add_virtual_intf returns.
+     */
+    if (type == NL80211_IFTYPE_P2P_DEVICE) {
+        vif = kzalloc(sizeof(*vif), GFP_KERNEL);
+        if (!vif)
+            return ERR_PTR(-ENOMEM);
+        ether_addr_copy(vif->wdev.address, addr);
+        vwifi_init_vif(vif, wiphy, radio->group, radio, type);
+        return &vif->wdev;
+    }
+
+    vif = vwifi_alloc_netdev(wiphy, radio->group, radio, name, assign_type,
+                             type, addr);
+    if (!vif)
+        return ERR_PTR(-ENOMEM);
+    err = cfg80211_register_netdevice(vif->ndev);
+    if (err) {
+        vwifi_mgmt_deinit(&vif->mgmt);
+        free_netdev(vif->ndev);
+        return ERR_PTR(err);
+    }
+    vif->ndev->needs_free_netdev = true;
+    return &vif->wdev;
+}
+
+static int vwifi_start_p2p_device(struct wiphy *wiphy,
+                                  struct wireless_dev *wdev)
+{
+    vwifi_mgmt_start(vwifi_wdev_mgmt(wdev));
+    return 0;
+}
+
+static void vwifi_stop_p2p_device(struct wiphy *wiphy,
+                                  struct wireless_dev *wdev)
+{
+    vwifi_abort_scan(wdev_get_vwifi_vif(wdev));
+    vwifi_mgmt_stop(vwifi_wdev_mgmt(wdev));
+}
+
+static int vwifi_del_virtual_intf(struct wiphy *wiphy,
+                                  struct wireless_dev *wdev)
+{
+    struct vwifi_vif *vif = wdev_get_vwifi_vif(wdev);
+
+    if (vif == vif->radio)
+        return -EOPNOTSUPP;
+    cancel_delayed_work_sync(&vif->roam_work);
+    cfg80211_unregister_wdev(wdev);
+    vwifi_mgmt_deinit(&vif->mgmt);
+    cancel_work_sync(&vif->cqm_work);
+    if (!vif->ndev)
+        kfree(vif);
+    return 0;
+}
+
 /* Called by kernel when user decided to change the interface type. */
 static int vwifi_change_iface(struct wiphy *wiphy,
                               struct net_device *ndev,
                               enum nl80211_iftype type,
                               struct vif_params *params)
 {
+    struct vwifi_vif *vif = ndev_get_vwifi_vif(ndev);
+
+    if (vwifi_group_type(type) != (vif != vif->radio))
+        return -EOPNOTSUPP;
     switch (type) {
+    case NL80211_IFTYPE_P2P_CLIENT:
+    case NL80211_IFTYPE_P2P_GO:
     case NL80211_IFTYPE_STATION:
     case NL80211_IFTYPE_AP:
         ndev->ieee80211_ptr->iftype = type;
@@ -2443,7 +2588,7 @@ static void vwifi_expire_ap(struct vwifi_vif *ap)
         struct ieee80211_channel *channel;
         struct cfg80211_bss *bss;
 
-        if (sta->group != ap->group || sta == ap)
+        if (sta->group != ap->group || sta == ap->radio)
             continue;
         channel = ieee80211_get_channel(wiphy, ap->channel->center_freq);
         if (!channel)
@@ -2767,9 +2912,26 @@ static void vwifi_abort_scan(struct vwifi_vif *vif)
 static void vwifi_delete_interface(struct vwifi_vif *vif)
 {
     struct wiphy *wiphy = vif->wdev.wiphy;
+    struct wireless_dev *wdev, *next;
     struct bss_sta_entry *sta_ent;
     struct hlist_node *tmp;
     int bkt;
+
+    /* Keep the primary vif alive until every dependent wdev is gone.
+     * As in nl80211_del_interface, close netdevs outside the wiphy lock.
+     */
+    rtnl_lock();
+    vif->removing = true;
+    list_for_each_entry_safe (wdev, next, &wiphy->wdev_list, list) {
+        if (wdev == &vif->wdev)
+            continue;
+        if (wdev->netdev)
+            dev_close(wdev->netdev);
+        wiphy_lock(wiphy);
+        vwifi_del_virtual_intf(wiphy, wdev);
+        wiphy_unlock(wiphy);
+    }
+    rtnl_unlock();
 
     /* cfg80211 runs the normal stop_ap/disconnect path on unregister.
      * ndo_stop also drains pending scans before the request is released.
@@ -2952,6 +3114,10 @@ static int vwifi_leave_ibss(struct wiphy *wiphy, struct net_device *ndev)
 }
 
 static struct cfg80211_ops vwifi_cfg_ops = {
+    .add_virtual_intf = vwifi_add_virtual_intf,
+    .del_virtual_intf = vwifi_del_virtual_intf,
+    .start_p2p_device = vwifi_start_p2p_device,
+    .stop_p2p_device = vwifi_stop_p2p_device,
     .change_virtual_intf = vwifi_change_iface,
     .scan = vwifi_scan,
     .mgmt_tx = vwifi_mgmt_tx,
@@ -3041,6 +3207,8 @@ static const struct ieee80211_rate vwifi_supported_rates[] = {
  */
 struct vwifi_bands {
     u32 ciphers[ARRAY_SIZE(vwifi_ciphers)];
+    struct ieee80211_iface_combination combination;
+    struct ieee80211_iface_limit limits[3];
     struct ieee80211_supported_band band_2ghz, band_5ghz;
     struct ieee80211_channel
         channels_2ghz[ARRAY_SIZE(vwifi_supported_channels_2ghz)];
@@ -3197,6 +3365,29 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
         disabled |= BIT(i);
     }
 
+    /* Advertise one independent group interface alongside the station
+     * and the management-only discovery device.
+     */
+    if ((wiphy->interface_modes & BIT(NL80211_IFTYPE_STATION)) &&
+        (wiphy->interface_modes & BIT(NL80211_IFTYPE_P2P_DEVICE)) &&
+        (wiphy->interface_modes &
+         (BIT(NL80211_IFTYPE_P2P_CLIENT) | BIT(NL80211_IFTYPE_P2P_GO)))) {
+        bands->limits[0].types = BIT(NL80211_IFTYPE_STATION);
+        bands->limits[1].types = BIT(NL80211_IFTYPE_P2P_DEVICE);
+        bands->limits[2].types =
+            wiphy->interface_modes &
+            (BIT(NL80211_IFTYPE_P2P_CLIENT) | BIT(NL80211_IFTYPE_P2P_GO));
+        for (i = 0; i < ARRAY_SIZE(bands->limits); i++)
+            bands->limits[i].max = 1;
+        bands->combination.limits = bands->limits;
+        bands->combination.n_limits = ARRAY_SIZE(bands->limits);
+        bands->combination.max_interfaces = ARRAY_SIZE(bands->limits);
+        bands->combination.num_different_channels = 1;
+        wiphy->iface_combinations = &bands->combination;
+        wiphy->n_iface_combinations = 1;
+    }
+    wiphy->features |= NL80211_FEATURE_MAC_ON_CREATE;
+
     wiphy->cipher_suites = bands->ciphers;
     for (i = 0; i < ARRAY_SIZE(vwifi_ciphers); i++) {
         if (disabled & BIT(i))
@@ -3240,8 +3431,10 @@ static int vwifi_add_radio(struct net *net,
 
     wiphy_net_set(wiphy, net);
     ether_addr_copy(wiphy->perm_addr, addr);
-    wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
-                             BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_ADHOC);
+    wiphy->interface_modes =
+        BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_AP) |
+        BIT(NL80211_IFTYPE_ADHOC) | BIT(NL80211_IFTYPE_P2P_DEVICE) |
+        BIT(NL80211_IFTYPE_P2P_CLIENT) | BIT(NL80211_IFTYPE_P2P_GO);
     bands = wiphy_priv(wiphy);
     memcpy(bands->channels_2ghz, vwifi_supported_channels_2ghz,
            sizeof(bands->channels_2ghz));
