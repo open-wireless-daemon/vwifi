@@ -39,6 +39,8 @@ EOF""")
         wait(f"journalctl -u {ns}-ap | grep AP-ENABLED")
         machine.succeed(f"ip -n {ns}-ap addr add {subnet}.1/24 dev ap")
         machine.succeed(ns_command(ns, f"signal {ns}-sta {ns}-ap -42"))
+    machine.fail(ns_command("red", f"add duplicate {group_sta}"))
+    machine.fail(ns_command("blue", "add red-sta 02:00:00:00:01:03"))
     assert not machine.succeed("iw dev").strip()
 
 with subtest("Scan and associate only within the creating namespace"):
@@ -65,12 +67,19 @@ with subtest("A radio survives the loss of a temporary namespace"):
                     "ip netns del temporary")
     wait("iw phy moved info")
     assert "No such device" in machine.fail(f"bash -c 'echo del moved > {ctl}' 2>&1")
+    # The interface now lives in init_net but its IBSS is still in red.
+    dev = machine.succeed("iw dev | awk '/Interface/ {print $2}'").strip()
+    machine.succeed(f"iw dev {dev} set type ibss", f"ip link set {dev} up",
+                    f"iw dev {dev} ibss join visiting 2437")
+    for ns in ("red", "blue"):
+        scan = machine.succeed(f"ip netns exec {ns} iw dev client scan flush")
+        assert ("02:00:00:00:01:03" in scan) == (ns == "red")
     machine.succeed(ns_command("red", "del moved"))
 
 with subtest("Remove a group during a scan with delayed traffic queued"):
     machine.succeed(ns_command("red", "filter red-sta red-ap 0x0800 30000"))
     machine.fail("ip netns exec red ping -c 1 -W 1 192.0.2.1")
-    machine.succeed("ip netns exec red iw dev client scan trigger; ip netns del red")
+    machine.succeed("ip netns exec red iw dev client scan trigger && ip netns del red")
     # Namespace cleanup is asynchronous. Reusing both globally unique
     # names proves that even the radio moved to red-ap was unregistered.
     for phy, mac in [("red-sta", group_sta), ("red-ap", group_bssid)]:
@@ -82,5 +91,25 @@ with subtest("Remove a group during a scan with delayed traffic queued"):
     machine.succeed("if systemctl is-active --quiet red-ap; then systemctl stop red-ap; fi",
                     "systemctl stop blue-ap", ns_command("blue", "del blue-ap"),
                     ns_command("blue", "del blue-sta"), "ip netns del blue",
-                    "ip netns del blue-ap", "ip netns del red-ap", "rmmod vwifi")
+                    "ip netns del blue-ap", "ip netns del red-ap")
+
+with subtest("Clean up eight parallel workers when their last processes exit"):
+    # These workers keep the original sysfs mount. Use a netlink dump so
+    # iw does not look up the wiphy index by name in the old namespace.
+    machine.succeed(f"""
+        pids=()
+        for i in {{1..8}}; do
+            unshare --net bash -ec '
+                echo add worker-$1 {group_sta} > {ctl}
+                iw dev | grep -F "addr {group_sta}"
+                iw phy | grep -Fx "Wiphy worker-$1"
+            ' worker "$i" &
+            pids+=($!)
+        done
+        for pid in "${{pids[@]}}"; do wait "$pid" || exit 1; done
+    """)
+    for worker in range(1, 9):
+        wait(f"echo 'add worker-{worker} {group_sta}' > {ctl}")
+        control(f"del worker-{worker}")
+    machine.succeed("rmmod vwifi")
     machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")

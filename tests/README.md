@@ -47,7 +47,10 @@ As root, write one command at a time to `/sys/kernel/debug/vwifi/control`.
 Use the wiphy name for each PHY argument. To find the current interface name,
 match the wiphy index from `iw phy PHY info` with the corresponding `phy#N`
 entry in `iw dev`. Interfaces start as `vwN`, but cfg80211 can rename them
-to `wlanN` on a move if the original name is taken.
+to `wlanN` on a move if the original name is taken. After `unshare --net`,
+the old sysfs mount can hide the new wiphy from name-based `iw` lookups.
+Use `iw phy` and `iw dev` to list radios through netlink, or mount sysfs
+for the new namespace in a private mount namespace.
 
 ### Network namespaces
 
@@ -76,7 +79,9 @@ nsenter --net=/run/netns/suite sh -c 'echo signal suite1 suite0 -45 > /sys/kerne
 When the creating namespace goes away, vwifi removes its radios wherever
 they reside, along with their rules and queued frames. If only the destination
 namespace goes away, cfg80211 returns visiting radios to the initial namespace.
-The [namespace tests](namespaces.py) exercise both cases.
+The [namespace tests](namespaces.py) exercise both cases. They also launch
+eight parallel workers that exit without explicitly deleting their radios
+and check that every wiphy name becomes available again.
 
 ### Commands
 
