@@ -34,18 +34,20 @@ roam to another hostapd AP, port authorization events and traffic. Dropping
 the station's EAPOL replies must cause a connection timeout on both APs.
 
 The [FT-PSK test](ft.py) enables `features=fw_roam,psk_offload` on
-the station. It checks initial FT-PSK associations to two APs in the
-same mobility domain. With device AP SME, hostapd must include the
-mobility domain and initial fast transition elements in
-`assocresp_elements`. The R0KH-ID and R1KH-ID must match the AP's
-`nas_identifier` and `r1_key_holder`. These are identifiers, not keys.
-An FT reassociation requires a fresh response with the target's MIC
-and wrapped keys. Use `features=ap_mlme` on the target radio so hostapd
-can generate it. Omit the static `assocresp_elements` on this AP.
-The test blocks EAPOL in both directions during the transition and checks
-FT authentication, hostapd authorization, OWD's BSSID and traffic.
-An FT roam to a device AP SME radio returns `EOPNOTSUPP` and keeps the
-current link.
+the station and `features=ap_mlme` on both roaming APs. Hostapd handles
+authentication and association and supplies the FT elements in each
+response. The test drops a reassociation response, checks that the old
+link still works, then roams to the target and back. It blocks EAPOL
+during each transition and checks FT authentication, port authorization,
+OWD's BSSID and traffic. After the return roam, the AP initiates a
+pairwise rekey over EAPOL.
+
+The test also covers initial FT-PSK association with a device AP SME.
+In this mode hostapd must include the mobility domain and initial fast
+transition elements in `assocresp_elements`. The R0KH-ID and R1KH-ID must
+match the AP's `nas_identifier` and `r1_key_holder`. An FT roam to this
+radio returns `EOPNOTSUPP` and keeps the current link because the static
+template cannot carry a fresh MIC and wrapped keys.
 
 A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
@@ -240,11 +242,12 @@ or repeated options cause the command to fail.
   installs simulated pairwise and group keys. Data frames remain plaintext.
   Combine with `fw_roam` to repeat the handshake on a second AP.
 - `features=ap_mlme` lets hostapd handle AP management frames. This
-  applies to the AP radio only. The station still uses FullMAC CONNECT.
+  mode accepts stations using PSK offload via FullMAC CONNECT.
   Hostapd can subscribe to neighboring beacons on its channel.
   For over-the-air FT use a single FT-PSK AKM, CCMP, no PMF,
   `ft_psk_generate_local=1` and `ft_over_ds=0` in the same mobility
-  domain. The optional `roam` delay is for device AP SME only.
+  domain. Leave `assocresp_elements` unset. The optional `roam` delay
+  is for device AP SME only.
 - `iftype_disable` accepts `station`, `ap`, `adhoc`, `p2p_device`, `p2p_client`, `p2p_go`
   and `mesh_point`. Disabling an unsupported mode has no effect. The
   initial interface uses the first remaining mode in the order station,

@@ -172,8 +172,10 @@ struct vwifi_psk {
     u8 r1kh[ETH_ALEN];
     u8 pmk[WLAN_PMK_LEN];
     u32 akm;
+    u8 *resp_ie;
+    size_t resp_ie_len;
     struct cfg80211_bss *bss;
-    bool roaming, had_link;
+    bool roaming, had_link, transitioned;
     struct_group(exchange, u8 snonce[32], anonce[32]; u8 ptk[48];
                  u8 pmk_r1_name[WLAN_PMKID_LEN];
                  u8 tk[WLAN_KEY_LEN_CCMP], gtk[WLAN_KEY_LEN_CCMP];
@@ -182,7 +184,9 @@ struct vwifi_psk {
                  bool started, installed, waiting_m3;);
 };
 
-/* Keep the old link and its keys while a target AP processes FT. */
+/* An AP with userspace MLME accepts clients through management frames.
+ * During reassociation the previous link keeps its own keys.
+ */
 struct vwifi_ft {
     struct vwifi_psk *psk;
     u8 *req_ie, *resp_ie;
@@ -1411,6 +1415,7 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
             vwifi_probe_response(dst->wdev->wiphy, chan, dbm, hdr, tx->len);
         if (!multicast && dst->vif->ft && dst->vif->pending_ap == src->vif &&
             (stype == IEEE80211_STYPE_AUTH ||
+             stype == IEEE80211_STYPE_ASSOC_RESP ||
              stype == IEEE80211_STYPE_REASSOC_RESP)) {
             vwifi_ft_rx(dst->vif, hdr, tx->len);
             continue;
@@ -2328,6 +2333,7 @@ static void vwifi_psk_free(struct vwifi_psk *psk)
         return;
     crypto_free_shash(psk->mic);
     crypto_free_shash(psk->prf);
+    kfree(psk->resp_ie);
     kfree_sensitive(psk);
 }
 
@@ -2520,6 +2526,16 @@ done:
     return err;
 }
 
+static const struct element *vwifi_psk_response_ie(struct vwifi_vif *sta, u8 id)
+{
+    const struct vwifi_psk *psk = sta->psk;
+    const struct vwifi_beacon *bcn = &sta->ap->beacon;
+
+    if (psk->resp_ie)
+        return cfg80211_find_elem(id, psk->resp_ie, psk->resp_ie_len);
+    return cfg80211_find_elem(id, bcn->assocresp_ies, bcn->assocresp_ies_len);
+}
+
 /* An initial mobility domain association carries the key holder IDs in
  * the AP's FTIE. The fixed fields (MIC control, MIC and two nonces) are
  * zero. Never infer either identifier from the BSSID.
@@ -2538,11 +2554,11 @@ static int vwifi_ft_derive(struct vwifi_vif *sta)
 
     mde = cfg80211_find_elem(WLAN_EID_MOBILITY_DOMAIN, sta->assoc_ie,
                              sta->assoc_ie_len);
-    fte = cfg80211_find_elem(WLAN_EID_FAST_BSS_TRANSITION, bcn->assocresp_ies,
-                             bcn->assocresp_ies_len);
+    fte = vwifi_psk_response_ie(sta, WLAN_EID_FAST_BSS_TRANSITION);
     if (!mde || mde->datalen != 3 ||
         !vwifi_psk_has_ie(mde, bcn->ies, bcn->len) ||
-        !vwifi_psk_has_ie(mde, bcn->assocresp_ies, bcn->assocresp_ies_len) ||
+        !vwifi_psk_has_ie(vwifi_psk_response_ie(sta, WLAN_EID_MOBILITY_DOMAIN),
+                          sta->assoc_ie, sta->assoc_ie_len) ||
         !fte || fte->datalen < VWIFI_FT_FIXED_LEN ||
         memchr_inv(fte->data, 0, VWIFI_FT_FIXED_LEN))
         return -EINVAL;
@@ -2659,6 +2675,8 @@ static int vwifi_psk_derive(struct vwifi_vif *sta)
     size_t offset;
     int err;
 
+    if (psk->transitioned)
+        return vwifi_ft_derive_ptk(psk, sta->ndev->dev_addr, sta->bssid);
     if (psk->akm == WLAN_AKM_SUITE_FT_PSK)
         return vwifi_ft_derive(sta);
     memcpy(input, label, sizeof(label));
@@ -2734,7 +2752,6 @@ static int vwifi_psk_mic(struct vwifi_psk *psk, struct vwifi_eapol_key *key)
 
 static int vwifi_psk_m2(struct vwifi_vif *sta, u8 *data)
 {
-    const struct vwifi_beacon *bcn = &sta->ap->beacon;
     const struct element *rsn, *mde, *fte;
     int len;
 
@@ -2744,13 +2761,18 @@ static int vwifi_psk_m2(struct vwifi_vif *sta, u8 *data)
         return 2 + rsn->datalen;
     }
 
-    len = vwifi_ft_rsne(rsn, sta->psk->pmk_r1_name, data, VWIFI_M2_MAX_LEN);
-    if (len < 0)
-        return len;
+    /* The reassociation request already contains the target's PMKR1Name. */
+    if (sta->psk->transitioned) {
+        len = 2 + rsn->datalen;
+        memcpy(data, rsn, len);
+    } else {
+        len = vwifi_ft_rsne(rsn, sta->psk->pmk_r1_name, data, VWIFI_M2_MAX_LEN);
+        if (len < 0)
+            return len;
+    }
     mde = cfg80211_find_elem(WLAN_EID_MOBILITY_DOMAIN, sta->assoc_ie,
                              sta->assoc_ie_len);
-    fte = cfg80211_find_elem(WLAN_EID_FAST_BSS_TRANSITION, bcn->assocresp_ies,
-                             bcn->assocresp_ies_len);
+    fte = vwifi_psk_response_ie(sta, WLAN_EID_FAST_BSS_TRANSITION);
     if (!mde || mde->datalen != 3 || !fte)
         return -EINVAL;
     memcpy(data + len, mde, 2 + mde->datalen);
@@ -2819,8 +2841,7 @@ static bool vwifi_psk_check_rsn(struct vwifi_vif *sta,
         return false;
     mde = cfg80211_find_elem(WLAN_EID_MOBILITY_DOMAIN, sta->assoc_ie,
                              sta->assoc_ie_len);
-    fte = cfg80211_find_elem(WLAN_EID_FAST_BSS_TRANSITION, bcn->assocresp_ies,
-                             bcn->assocresp_ies_len);
+    fte = vwifi_psk_response_ie(sta, WLAN_EID_FAST_BSS_TRANSITION);
     return vwifi_psk_has_ie((const struct element *) expected, data, len) &&
            vwifi_psk_has_ie(mde, data, len) && vwifi_psk_has_ie(fte, data, len);
 }
@@ -3213,14 +3234,45 @@ static void vwifi_roam_work(struct work_struct *work)
     spin_unlock_bh(&vif_list_lock);
 }
 
-static void vwifi_unlink_sta(struct vwifi_vif *sta)
+/* A userspace AP MLME learns about a departure on the air. It does not
+ * use the DEL_STATION event that device AP SME sends to hostapd.
+ */
+static void vwifi_leave_ap(struct vwifi_vif *sta, struct vwifi_vif *ap)
+{
+    size_t len = DOT11_MGMT_HDR_LEN + sizeof(__le16);
+    struct vwifi_mgmt_frame *tx;
+    struct ieee80211_mgmt *hdr;
+
+    if (!ap->ap_enabled)
+        return;
+    tx = kzalloc(struct_size(tx, buf, len), GFP_ATOMIC);
+    if (!tx)
+        return;
+    tx->chan =
+        ieee80211_get_channel(sta->wdev.wiphy, ap->chandef.chan->center_freq);
+    tx->len = len;
+    hdr = (void *) tx->buf;
+    hdr->frame_control = cpu_to_le16(IEEE80211_STYPE_DEAUTH);
+    ether_addr_copy(hdr->sa, sta->ndev->dev_addr);
+    ether_addr_copy(hdr->da, ap->bssid);
+    ether_addr_copy(hdr->bssid, ap->bssid);
+    hdr->u.deauth.reason_code = cpu_to_le16(WLAN_REASON_DEAUTH_LEAVING);
+    if (tx->chan)
+        vwifi_mgmt_deliver(&sta->mgmt, tx);
+    kfree(tx);
+}
+
+static void vwifi_unlink_sta(struct vwifi_vif *sta, bool leaving)
 {
     sta->csa.starting = sta->csa.finishing = false;
     sta->roam_pending = false;
     cancel_delayed_work(&sta->roam_work);
     vwifi_flush_frames(sta);
-    cfg80211_del_sta(vwifi_sta_device(sta->ap), sta->ndev->dev_addr,
-                     GFP_ATOMIC);
+    if (sta->ap->wdev.wiphy->flags & WIPHY_FLAG_HAVE_AP_SME)
+        cfg80211_del_sta(vwifi_sta_device(sta->ap), sta->ndev->dev_addr,
+                         GFP_ATOMIC);
+    else if (leaving)
+        vwifi_leave_ap(sta, sta->ap);
     list_del_init(&sta->bss_list);
     sta->ap = NULL;
     sta->cqm_last = 0;
@@ -3237,7 +3289,7 @@ static void vwifi_disconnect_sta(struct vwifi_vif *sta, u16 reason, bool local)
         ether_addr_copy(sta->last_bssid, sta->bssid);
         sta->last_leave = jiffies;
     }
-    vwifi_unlink_sta(sta);
+    vwifi_unlink_sta(sta, local);
     if (psk && psk->bss) {
         cancel_delayed_work(&sta->pending_work);
         cfg80211_put_bss(sta->wdev.wiphy, psk->bss);
@@ -3351,11 +3403,15 @@ static void vwifi_cancel_pending(struct vwifi_vif *sta)
 static void vwifi_fail_connect(struct vwifi_vif *sta, int status)
 {
     if (sta->ft) {
-        vwifi_end_pending(sta);
+        if (sta->ft->added)
+            vwifi_leave_ap(sta, sta->pending_ap);
         vwifi_ft_free(sta->ft);
         sta->ft = NULL;
-        sta->sme_state = SME_CONNECTED;
-        return;
+        if (sta->ap) {
+            vwifi_end_pending(sta);
+            sta->sme_state = SME_CONNECTED;
+            return;
+        }
     }
     /* A failed CONNECT releases the previous BSS in cfg80211 but does
      * not clear its connected flag. Drop the old link before reporting
@@ -3392,6 +3448,26 @@ static void vwifi_begin_pending(struct vwifi_vif *sta,
     mod_delayed_work(system_wq, &sta->pending_work, timeout);
 }
 
+/* Offload makes a successful CONNECT or ROAM the end of the handshake.
+ * Keep the BSS reference until the authenticator accepts message 4.
+ */
+static void vwifi_psk_begin(struct vwifi_vif *sta,
+                            struct cfg80211_bss *bss,
+                            bool roaming,
+                            unsigned long delay)
+{
+    struct vwifi_psk *psk = sta->psk;
+
+    memzero_explicit(&psk->exchange, sizeof(psk->exchange));
+    psk->bss = bss;
+    psk->roaming = roaming;
+    sta->sta_authorized = sta->ap_authorized = false;
+    sta->sme_state = SME_CONNECTING;
+    delay += msecs_to_jiffies(5000);
+    sta->pending_due = jiffies + delay;
+    mod_delayed_work(system_wq, &sta->pending_work, delay);
+}
+
 /* Until both the station and target accept reassociation, ordinary data
  * and the controlled port still belong to the current AP.
  */
@@ -3401,7 +3477,7 @@ static void vwifi_ft_complete(struct vwifi_vif *sta)
     struct vwifi_vif *ap = sta->pending_ap;
     struct cfg80211_bss *bss = sta->pending_bss;
 
-    if (!ft->authorized || !ft->resp_ie)
+    if (!ft->resp_ie || (sta->ap && !ft->authorized))
         return;
     if (bss->channel->center_freq != ap->chandef.chan->center_freq) {
         vwifi_fail_connect(sta, -1);
@@ -3409,21 +3485,34 @@ static void vwifi_ft_complete(struct vwifi_vif *sta)
     }
     sta->pending_bss = NULL;
     vwifi_end_pending(sta);
-    vwifi_unlink_sta(sta);
-    vwifi_psk_free(sta->psk);
-    sta->psk = ft->psk;
-    ft->psk = NULL;
-    kfree(sta->assoc_ie);
-    sta->assoc_ie = ft->req_ie;
-    sta->assoc_ie_len = ft->req_ie_len;
-    ft->req_ie = NULL;
+    if (sta->ap) {
+        vwifi_unlink_sta(sta, true);
+        vwifi_psk_free(sta->psk);
+        sta->psk = ft->psk;
+        sta->psk->transitioned = true;
+        ft->psk = NULL;
+        kfree(sta->assoc_ie);
+        sta->assoc_ie = ft->req_ie;
+        sta->assoc_ie_len = ft->req_ie_len;
+        ft->req_ie = NULL;
+    }
+    sta->psk->resp_ie = ft->resp_ie;
+    sta->psk->resp_ie_len = ft->resp_ie_len;
     vwifi_link_sta(sta, ap);
-    sta->sta_authorized = sta->ap_authorized = true;
-    vwifi_roamed(sta, bss);
-    cfg80211_port_authorized(sta->ndev, sta->bssid, NULL, 0, GFP_ATOMIC);
+    if (!sta->psk->transitioned) {
+        /* Hostapd will send message 1 after receiving TX status for
+         * its Association Response. Keep its per-station elements.
+         */
+        vwifi_psk_begin(sta, bss, false, 0);
+    } else {
+        sta->sta_authorized = sta->ap_authorized = true;
+        vwifi_roamed(sta, bss);
+        cfg80211_port_authorized(sta->ndev, sta->bssid, NULL, 0, GFP_ATOMIC);
+        vwifi_check_cqm(sta);
+    }
+    ft->resp_ie = NULL;
     vwifi_ft_free(ft);
     sta->ft = NULL;
-    vwifi_check_cqm(sta);
 }
 
 /* A firmware-generated request passes through the same channel and frame
@@ -3449,27 +3538,46 @@ static int vwifi_ft_tx(struct vwifi_vif *sta, const u8 *auth, size_t auth_len)
     ether_addr_copy(hdr->bssid, ap->bssid);
     if (!auth) {
         hdr->frame_control = cpu_to_le16(IEEE80211_STYPE_AUTH);
-        hdr->u.auth.auth_alg = cpu_to_le16(WLAN_AUTH_FT);
+        hdr->u.auth.auth_alg =
+            cpu_to_le16(sta->ap ? WLAN_AUTH_FT : WLAN_AUTH_OPEN);
         hdr->u.auth.auth_transaction = cpu_to_le16(1);
         pos = hdr->u.auth.variable;
-        len = vwifi_ft_auth_ies(sta, pos,
-                                IEEE80211_MAX_DATA_LEN - (pos - tx->buf));
+        len = sta->ap ? vwifi_ft_auth_ies(
+                            sta, pos, IEEE80211_MAX_DATA_LEN - (pos - tx->buf))
+                      : 0;
     } else {
-        hdr->frame_control = cpu_to_le16(IEEE80211_STYPE_REASSOC_REQ);
-        hdr->u.reassoc_req.capab_info = cpu_to_le16(
+        __le16 caps = cpu_to_le16(
             WLAN_CAPABILITY_ESS | WLAN_CAPABILITY_PRIVACY |
             WLAN_CAPABILITY_SHORT_SLOT_TIME | WLAN_CAPABILITY_SHORT_PREAMBLE);
-        hdr->u.reassoc_req.listen_interval = cpu_to_le16(10);
-        ether_addr_copy(hdr->u.reassoc_req.current_ap, sta->bssid);
-        ies = pos = hdr->u.reassoc_req.variable;
+
+        if (sta->ap) {
+            hdr->frame_control = cpu_to_le16(IEEE80211_STYPE_REASSOC_REQ);
+            hdr->u.reassoc_req.capab_info = caps;
+            hdr->u.reassoc_req.listen_interval = cpu_to_le16(10);
+            ether_addr_copy(hdr->u.reassoc_req.current_ap, sta->bssid);
+            ies = pos = hdr->u.reassoc_req.variable;
+        } else {
+            hdr->frame_control = cpu_to_le16(IEEE80211_STYPE_ASSOC_REQ);
+            hdr->u.assoc_req.capab_info = caps;
+            hdr->u.assoc_req.listen_interval = cpu_to_le16(10);
+            ies = pos = hdr->u.assoc_req.variable;
+        }
         *pos++ = WLAN_EID_SSID;
         *pos++ = sta->ssid_len;
         memcpy(pos, sta->ssid, sta->ssid_len);
         pos += sta->ssid_len;
         memcpy(pos, rates, sizeof(rates));
         pos += sizeof(rates);
-        len = vwifi_ft_reassoc_ies(sta, auth, auth_len, pos,
-                                   IEEE80211_MAX_DATA_LEN - (pos - tx->buf));
+        if (sta->ap)
+            len =
+                vwifi_ft_reassoc_ies(sta, auth, auth_len, pos,
+                                     IEEE80211_MAX_DATA_LEN - (pos - tx->buf));
+        else if (sta->assoc_ie_len > IEEE80211_MAX_DATA_LEN - (pos - tx->buf))
+            len = -EMSGSIZE;
+        else {
+            len = sta->assoc_ie_len;
+            memcpy(pos, sta->assoc_ie, len);
+        }
         if (len >= 0) {
             sta->ft->req_ie_len = pos - ies + len;
             sta->ft->req_ie = kmemdup(ies, sta->ft->req_ie_len, GFP_ATOMIC);
@@ -3500,7 +3608,8 @@ static void vwifi_ft_rx(struct vwifi_vif *sta,
     if (ieee80211_is_auth(hdr->frame_control)) {
         offset = offsetof(struct ieee80211_mgmt, u.auth.variable);
         if (ft->req_ie || len < offset ||
-            le16_to_cpu(hdr->u.auth.auth_alg) != WLAN_AUTH_FT ||
+            le16_to_cpu(hdr->u.auth.auth_alg) !=
+                (sta->ap ? WLAN_AUTH_FT : WLAN_AUTH_OPEN) ||
             le16_to_cpu(hdr->u.auth.auth_transaction) != 2)
             return;
         err = hdr->u.auth.status_code
@@ -3508,12 +3617,13 @@ static void vwifi_ft_rx(struct vwifi_vif *sta,
                   : vwifi_ft_tx(sta, hdr->u.auth.variable, len - offset);
     } else {
         offset = offsetof(struct ieee80211_mgmt, u.assoc_resp.variable);
-        if (!ft->req_ie || ft->resp_ie || len < offset)
+        if (!ft->req_ie || ft->resp_ie || len < offset ||
+            ieee80211_is_reassoc_resp(hdr->frame_control) != !!sta->ap)
             return;
         ies = hdr->u.assoc_resp.variable;
-        err = hdr->u.assoc_resp.status_code
-                  ? -ECONNREFUSED
-                  : vwifi_ft_validate(sta, ies, len - offset);
+        err = hdr->u.assoc_resp.status_code ? -ECONNREFUSED : 0;
+        if (!err && sta->ap)
+            err = vwifi_ft_validate(sta, ies, len - offset);
         if (!err) {
             ft->resp_ie = kmemdup(ies, len - offset, GFP_ATOMIC);
             if (!ft->resp_ie)
@@ -3528,26 +3638,6 @@ static void vwifi_ft_rx(struct vwifi_vif *sta,
         pr_debug("vwifi: FT response rejected (%d)\n", err);
         vwifi_fail_connect(sta, -1);
     }
-}
-
-/* Offload makes a successful CONNECT or ROAM the end of the handshake.
- * Keep the BSS reference until the authenticator accepts message 4.
- */
-static void vwifi_psk_begin(struct vwifi_vif *sta,
-                            struct cfg80211_bss *bss,
-                            bool roaming,
-                            unsigned long delay)
-{
-    struct vwifi_psk *psk = sta->psk;
-
-    memzero_explicit(&psk->exchange, sizeof(psk->exchange));
-    psk->bss = bss;
-    psk->roaming = roaming;
-    sta->sta_authorized = sta->ap_authorized = false;
-    sta->sme_state = SME_CONNECTING;
-    delay += msecs_to_jiffies(5000);
-    sta->pending_due = jiffies + delay;
-    mod_delayed_work(system_wq, &sta->pending_work, delay);
 }
 
 static void vwifi_psk_authorized(struct vwifi_vif *sta)
@@ -3577,10 +3667,11 @@ static void vwifi_psk_authorized(struct vwifi_vif *sta)
     if (psk->roaming)
         vwifi_roamed(sta, psk->bss);
     else
-        cfg80211_connect_bss(sta->ndev, sta->bssid, psk->bss, sta->assoc_ie,
-                             sta->assoc_ie_len, bcn->assocresp_ies,
-                             bcn->assocresp_ies_len, WLAN_STATUS_SUCCESS,
-                             GFP_ATOMIC, NL80211_TIMEOUT_UNSPECIFIED);
+        cfg80211_connect_bss(
+            sta->ndev, sta->bssid, psk->bss, sta->assoc_ie, sta->assoc_ie_len,
+            psk->resp_ie ?: bcn->assocresp_ies,
+            psk->resp_ie ? psk->resp_ie_len : bcn->assocresp_ies_len,
+            WLAN_STATUS_SUCCESS, GFP_ATOMIC, NL80211_TIMEOUT_UNSPECIFIED);
     psk->bss = NULL;
     cfg80211_port_authorized(sta->ndev, sta->bssid, NULL, 0, GFP_ATOMIC);
     vwifi_check_cqm(sta);
@@ -3916,6 +4007,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     /* A cached SAE PMKSA uses Open System authentication. */
     bool sae = sme->auth_type == NL80211_AUTHTYPE_SAE;
     bool reassoc = !!sme->prev_bssid;
+    bool ap_mlme;
     bool invalid_pmkid, had_link;
     unsigned long rejoin = 0;
     u8 *ie = sme->ie_len ? kmemdup(sme->ie, sme->ie_len, GFP_KERNEL) : NULL;
@@ -3960,7 +4052,8 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         }
         goto out;
     }
-    if (!(ap->wdev.wiphy->flags & WIPHY_FLAG_HAVE_AP_SME)) {
+    ap_mlme = !(ap->wdev.wiphy->flags & WIPHY_FLAG_HAVE_AP_SME);
+    if (ap_mlme && (!psk || reassoc)) {
         err = -EOPNOTSUPP;
         goto out;
     }
@@ -3987,7 +4080,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
      * follows external auth. For OWE, the request goes to hostapd now
      * and its response arrives through update_owe_info.
      */
-    if (!sae) {
+    if (!sae && !ap_mlme) {
         bool lost_auth = vwifi_auth_blocked(sta, ap);
 
         if (lost_auth || vwifi_assoc_req_blocked(sta, ap, reassoc) ||
@@ -4035,7 +4128,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
      */
     had_link = !!sta->ap;
     if (had_link)
-        vwifi_unlink_sta(sta);
+        vwifi_unlink_sta(sta, true);
     vwifi_psk_free(sta->psk);
     if (psk)
         psk->had_link = had_link;
@@ -4048,7 +4141,12 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     sta->control_port = sme->crypto.control_port;
     sta->ssid_len = sme->ssid_len;
     memcpy(sta->ssid, sme->ssid, sme->ssid_len);
-    if (owe || sae || invalid_pmkid || rejoin) {
+    if (ap_mlme) {
+        vwifi_begin_pending(sta, ap, bss, msecs_to_jiffies(3000));
+        sta->ft = kzalloc(sizeof(*sta->ft), GFP_ATOMIC);
+        if (!sta->ft || vwifi_ft_tx(sta, NULL, 0))
+            vwifi_fail_connect(sta, -1);
+    } else if (owe || sae || invalid_pmkid || rejoin) {
         sta->pending_reassoc = reassoc;
         sta->pending_had_link = had_link;
         sta->pending_rejoin = !!rejoin;
@@ -4129,7 +4227,7 @@ static int vwifi_roam(struct vwifi_vif *sta,
     if (!bss)
         return -ENOENT;
 
-    vwifi_unlink_sta(sta);
+    vwifi_unlink_sta(sta, true);
     vwifi_link_sta(sta, ap);
     if (sta->psk) {
         vwifi_psk_begin(sta, bss, true, msecs_to_jiffies(max(0, delay_ms)));
@@ -4455,6 +4553,7 @@ static int vwifi_del_station(struct wiphy *wiphy,
             if (params->mac &&
                 !ether_addr_equal(sta->ndev->dev_addr, params->mac))
                 continue;
+            sta->ft->added = false;
             vwifi_fail_connect(sta, WLAN_STATUS_UNSPECIFIED_FAILURE);
             ret = 0;
         }
