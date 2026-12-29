@@ -17,16 +17,18 @@ for series in 6.1 6.6 6.12 6.18 7.3; do
 done
 ```
 
-[The test](owd.py) runs OWD's `iwd` on a station and two hostapd instances
-in separate network namespaces on channels 6 and 36. WPA2-PSK exercises OWD's FullMAC
-`NL80211_CMD_CONNECT` path and exchanges EAPOL through packet sockets. The
-daemons perform the handshake. The driver simulates key installation and
-port authorization without encrypting data frames.
+[The test](owd.py) starts OWD's `iwd` on a station and two hostapd instances
+in separate network namespaces on channels 6 and 36. WPA2-PSK exercises
+OWD's FullMAC `NL80211_CMD_CONNECT` path and exchanges EAPOL through packet
+sockets. The daemons perform the handshake. The driver simulates key
+installation and port authorization without encrypting data frames.
 
-The test checks the chosen BSSID, frequency, port authorization and traffic
-before and after a firmware roam. It also covers a stalled handshake,
-an AP kick, AP shutdown, radio removal during a scan and hidden SSID discovery.
-One AP requires management frame protection. OWD and hostapd negotiate it
+The test checks OWD's `Station.ConnectedAccessPoint` property alongside
+the kernel's BSSID, frequency, port authorization and traffic before and
+after a firmware roam. It also covers a stalled handshake, an AP kick,
+AP shutdown, radio removal during a scan and hidden SSID discovery.
+
+A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
 The driver does not transmit or protect management frames.
 The guest has no external network interface. It enables AF_ALG for OWD on

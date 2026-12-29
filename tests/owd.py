@@ -38,8 +38,13 @@ EOF""")
 
 
 def connected(index: int, bssid: str, freq: int) -> None:
-    wait(f"iwctl station vw1 show | grep -E 'ConnectedBss +{bssid}'")
+    # ConnectedBss comes from driver diagnostics. Also verify OWD's own
+    # station object after each roam and reconnect.
+    ap_path = bssid.replace(":", "")
+    wait(f"busctl get-property net.connman.iwd {station_path} "
+         f"net.connman.iwd.Station ConnectedAccessPoint | grep -F '/{ap_path}\"'")
     wait("iwctl station vw1 show | grep -E 'State +connected'")
+    machine.succeed(f"iw dev vw1 link | grep 'Connected to {bssid}'")
     machine.succeed(f"iw dev vw1 link | grep 'freq: {freq}'")
     wait(f"hostapd_cli -p /run/hostapd -i vw{index} sta {sta_mac} | grep AUTHORIZED")
     machine.succeed(f"ping -I vw1 -c 1 -W 2 192.0.2.{index + 1}")
@@ -49,6 +54,9 @@ machine.start()
 machine.wait_for_unit("multi-user.target")
 machine.succeed("if test -e /proc/sys/crypto/af_alg_restrict; then sysctl -w crypto.af_alg_restrict=0; fi")
 machine.succeed("modprobe cfg80211; insmod /etc/vwifi.ko station=4 fw_roam=1")
+phy = machine.succeed("iw dev vw1 info | awk '$1 == \"wiphy\" {print $2}'").strip()
+ifindex = machine.succeed("cat /sys/class/net/vw1/ifindex").strip()
+station_path = f"/net/connman/iwd/{phy}/{ifindex}"
 machine.succeed("iw reg set US")
 wait("iw reg get | grep 'country US:'")
 try:
