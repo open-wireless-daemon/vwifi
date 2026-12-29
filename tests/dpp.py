@@ -26,9 +26,11 @@ EOF""")
     wait(f"{cli} ping | grep PONG")
     wait("journalctl -u dpp-ap | grep AP-ENABLED")
     wait("iwctl station vw1 show")
-    phy = machine.succeed("iw dev vw1 info | awk '$1 == \"wiphy\" {print $2}'").strip()
-    ifindex = machine.succeed("cat /sys/class/net/vw1/ifindex").strip()
-    path = f"/net/connman/iwd/{phy}/{ifindex}"
+    # Let DPP initiate the connection. Otherwise OWD also queues an
+    # autoconnect scan that can run after association, when cfg80211
+    # rejects a randomized source address.
+    machine.succeed("iwctl station vw1 disconnect")
+    path = station_object_path()
     try:
         control("mgmt_filter vw_phy1 vw_phy0 d0 1 24 0409506f9a1a0101")
         reply = machine.succeed(f"busctl call net.connman.iwd {path} "

@@ -40,9 +40,10 @@ The driver passes management frames between local radios through nl80211.
 It does not encrypt data or generate or check management integrity codes.
 
 The [scan tests](scans.py) check that a requested scan finds a saved
-hidden network alongside a visible one. OWD enrolls with the visible
-network using a WPS PIN, then starts its own AP and scans for neighbors
-while the AP continues to run.
+hidden network alongside a visible one. Support for scan address
+randomization lets OWD probe for hidden networks on the first set of
+channels it scans. OWD enrolls with the visible network using a WPS PIN,
+then starts its own AP and scans for neighbors while the AP continues to run.
 
 The [AP test](ap.py) runs OWD as the WPA2 access point. It checks that
 wpa_supplicant completes the handshake, OWD authorizes the station and
@@ -92,9 +93,11 @@ HT20 IBSS, report one another as connected peers, and notice a departure.
 They run with both an open network and a passphrase.
 
 The [P2P tests](p2p.py) create a management-only P2P Device alongside
-the station and exercise a separate group client or group owner. OWD
-discovers a listening wpa_supplicant through an active scan. The scan
-visits the requested channels within a single 100 ms window.
+the station and exercise a separate group client or group owner. They
+check that a peer sees the masked scan address and its response reaches
+the scanner at that address. OWD discovers a listening wpa_supplicant
+through an active scan. The scan visits the requested channels within
+a single 100 ms window.
 The peers then negotiate a group with wpa_supplicant as its owner.
 The test checks that OWD receives the group credentials over WPS.
 It sets `EnableNetworkConfiguration=true` because the client can reach

@@ -29,10 +29,22 @@ try:
             machine.fail("ip link show group0")
         machine.succeed("iw dev vw1 info | grep 'type managed'")
 
+    with subtest("Receive a Probe Response at a temporary scan address"):
+        machine.succeed(f"{wpas} p2p_listen 30 | grep -x OK")
+        wdev = machine.succeed("iw dev | awk '$1 == \"wdev\" {id=$2} "
+                               "$2 == \"P2P-device\" {print id}'").strip()
+        # Include a P2P Capability attribute so the listening peer replies.
+        wait(f"iw wdev {wdev} scan freq 2462 flush "
+             "randomise=02:00:00:00:17:00/ff:ff:ff:ff:ff:00 "
+             "ies dd:09:50:6f:9a:09:02:02:00:00:00 ssid DIRECT- | grep 'SSID: DIRECT-'")
+        wait("journalctl -u p2p-wpas | grep 'RX frame .* sa=02:00:00:00:17:.. .*stype=4 '")
+        # Keep the following discovery independent of these scan results.
+        scan = machine.succeed(f"iw wdev {wdev} scan freq 2462 flush passive")
+        assert "SSID: DIRECT-" not in scan, scan
+
     with subtest("Discover a listening supplicant through P2P probe responses"):
         # A listening peer sends no probes of its own. OWD can only learn
         # its identity from a Probe Response in the active scan results.
-        machine.succeed(f"{wpas} p2p_listen 30 | grep -x OK")
         # OWD releases discovery when the requesting bus client exits.
         peer_path = machine.succeed(f"""/etc/p2p-python - {adapter} <<'PY'
 import sys

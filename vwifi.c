@@ -196,6 +196,7 @@ struct vwifi_vif {
             u8 req_ssid[IEEE80211_MAX_SSID_LEN];
 
             struct cfg80211_scan_request *scan_request;
+            u8 scan_addr[ETH_ALEN];
             enum sme_state sme_state; /* connection information */
             /* last connection time to a AP (in jiffies) */
             unsigned long conn_time;
@@ -1296,10 +1297,12 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
 
         if (!dst->running || src->wdev->wiphy == dst->wdev->wiphy)
             continue;
-        if (!multicast && !ether_addr_equal(hdr->da, wdev_address(dst->wdev)))
-            continue;
         scan_resp =
             dst->scan && !multicast && stype == IEEE80211_STYPE_PROBE_RESP;
+        if (!multicast &&
+            !ether_addr_equal(hdr->da, scan_resp ? dst->vif->scan_addr
+                                                 : wdev_address(dst->wdev)))
+            continue;
         chan = scan_resp ? vwifi_probe_channel(dst->scan, tx->chan->center_freq,
                                                hdr->bssid)
                          : vwifi_mgmt_channel(dst);
@@ -2093,7 +2096,7 @@ static void vwifi_p2p_scan_start(struct vwifi_vif *vif)
     hdr = (void *) tx->buf;
     hdr->frame_control = cpu_to_le16(IEEE80211_STYPE_PROBE_REQ);
     eth_broadcast_addr(hdr->da);
-    ether_addr_copy(hdr->sa, wdev_address(req->wdev));
+    ether_addr_copy(hdr->sa, vif->scan_addr);
     eth_broadcast_addr(hdr->bssid);
 
     for (i = 0; i < req->n_ssids; i++) {
@@ -2853,6 +2856,14 @@ static int vwifi_scan(struct wiphy *wiphy,
         return -EBUSY;
     }
 
+    /* Keep one source address for all probes and their replies. Local AP
+     * discovery is offloaded and never transmits the interface address.
+     */
+    if (request->flags & NL80211_SCAN_FLAG_RANDOM_ADDR)
+        get_random_mask_addr(vif->scan_addr, request->mac_addr,
+                             request->mac_addr_mask);
+    else
+        ether_addr_copy(vif->scan_addr, wdev_address(request->wdev));
     vif->scan_request = request;
 
     mutex_unlock(&vif->lock);
@@ -4476,6 +4487,7 @@ static int vwifi_add_radio(struct net *net,
     wiphy->max_remain_on_channel_duration = 5000;
     wiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL | WIPHY_FLAG_OFFCHAN_TX;
     wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_MULTICAST_REGISTRATIONS);
+    wiphy->features |= NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR;
     wiphy->max_scan_ssids = MAX_PROBED_SSIDS;
     wiphy->max_scan_ie_len = IE_MAX_LEN;
     wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
@@ -4561,7 +4573,7 @@ static void vwifi_virtio_scan_request(struct vwifi_vif *vif)
 
     eth = (struct ethhdr *) skb->data;
     eth_broadcast_addr(eth->h_dest);
-    memcpy(eth->h_source, vif->ndev->dev_addr, ETH_ALEN);
+    ether_addr_copy(eth->h_source, vif->scan_addr);
 
     /* We treat our management frame as 802.3 type, so we put length here */
     eth->h_proto = htons(len);
