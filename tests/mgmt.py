@@ -1,3 +1,13 @@
+import re
+
+
+def check_tx_status(events: str, expected: list[int]) -> None:
+    # Check raw events before wpa_supplicant filters out stale TX cookies.
+    statuses = re.findall(r"Frame TX status event .* cookie=(0x[0-9a-f]+) ack=(\d)", events)
+    assert [int(ack) for cookie, ack in statuses] == expected, events
+    assert len({cookie for cookie, ack in statuses}) == len(expected), events
+
+
 # Exercise the real userspace MLME clients with firmware roaming disabled.
 machine.succeed("insmod /etc/vwifi.ko station=3", "systemd-run --unit=mgmt-events iw event")
 try:
@@ -82,12 +92,50 @@ EOF""")
                         "iw dev vw1 roc start 2437 5000")
         wait("journalctl -u mgmt-queue | grep 'MGMT-TX-STATUS freq=2437 .*result=SUCCESS'")
         events = machine.succeed("journalctl -u mgmt-queue -o cat")
+        check_tx_status(events, [0, 1])
         assert (events.index("Send action frame: freq=2437") <
                 events.index("TX frame wait expired for cookie") <
                 events.index("MGMT-TX-STATUS freq=2437")), events
         machine.succeed("systemctl stop mgmt-queue", "rmmod vwifi")
+
+    with subtest("Receive replies during an off-channel Action frame wait"):
+        machine.succeed("insmod /etc/vwifi.ko station=2")
+        for index, unit in enumerate(["mgmt-wait", "mgmt-reply"]):
+            machine.succeed(f"systemd-run --unit={unit} wpa_supplicant -d -Dnl80211 "
+                            f"-i vw{index} -C /run/wpa_supplicant")
+            wait(f"wpa_cli -i vw{index} ping | grep PONG")
+        machine.succeed("systemd-run --unit=mgmt-listen iw dev vw0 mgmt dump "
+                        "frame d0 04:09:02:00:00:01 count 2")
+        rx_mac = machine.succeed("cat /sys/class/net/vw0/address").strip()
+
+        def send_action_reply(number: int) -> None:
+            machine.succeed(f"wpa_cli -i vw1 raw MGMT_TX {rx_mac} ff:ff:ff:ff:ff:ff "
+                            f"freq=2417 wait_time=0 action=040902000001{number:02x} | grep OK")
+            wait(f"journalctl -u mgmt-reply | grep -c 'Frame TX status event' | grep -x {number}")
+
+        send_action_reply(1)
+        # Like a DPP chirp, the broadcast is never ACKed. Its TX wait
+        # keeps the station listening for replies without an explicit ROC.
+        machine.succeed("wpa_cli -i vw0 raw MGMT_TX ff:ff:ff:ff:ff:ff ff:ff:ff:ff:ff:ff "
+                        "freq=2417 wait_time=5000 action=04090200000100 | grep OK")
+        wait("journalctl -u mgmt-wait | grep 'MGMT-TX-STATUS freq=2417 .*result=NO_ACK'")
+        control("mgmt_filter vw_phy1 vw_phy0 d0 1 24 040902000001")
+        send_action_reply(2)
+        # Lose only the ACK. Both this frame and the retry must arrive.
+        control("filter vw_phy0 vw_phy1 0 -1")
+        send_action_reply(3)
+        control("filter vw_phy0 vw_phy1 0 0")
+        send_action_reply(4)
+        wait("journalctl -u mgmt-listen | grep '04 09 02 00 00 01 03'")
+        wait("journalctl -u mgmt-listen | grep '04 09 02 00 00 01 04'")
+        wait("journalctl -u mgmt-wait | grep 'TX frame wait expired for cookie'")
+        send_action_reply(5)
+        check_tx_status(machine.succeed("journalctl -u mgmt-wait -o cat"), [0])
+        check_tx_status(machine.succeed("journalctl -u mgmt-reply -o cat"), [0, 0, 0, 1, 0])
+        machine.succeed("systemctl stop mgmt-wait mgmt-reply", "rmmod vwifi")
         machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
 except Exception:
     print(machine.execute("journalctl -b -u owd -u btm0 -u btm2 -u mgmt-events "
-                          "-u mgmt-tx -u mgmt-rx -u mgmt-queue --no-pager; iw dev; dmesg | tail -60")[1])
+                          "-u mgmt-tx -u mgmt-rx -u mgmt-queue -u mgmt-wait -u mgmt-reply "
+                          "-u mgmt-listen --no-pager; iw dev; dmesg | tail -60")[1])
     raise

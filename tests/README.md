@@ -84,7 +84,9 @@ off-channel Action frame delivery, transmit status, remain-on-channel
 expiry and cancellation. Each interface can listen on one temporary
 channel for up to five seconds. A frame queued for another channel waits
 until the current response wait or remain-on-channel ends. Management
-frames stay within the creating namespace's group.
+frames stay within the creating namespace's group. The test counts TX
+status events by cookie, checks reception during a broadcast frame's
+response window and distinguishes a lost frame from a lost ACK.
 
 The [radio measurement tests](measurement.py) check an ANQP exchange
 with a Hotspot 2.0 AP before association. Once connected to a second
