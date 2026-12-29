@@ -57,6 +57,10 @@ The [DPP test](dpp.py) drops the first Authentication Response, checks
 OWD's retry, and verifies that provisioning by wpa_supplicant leads to a
 connection to the configured WPA2 network.
 
+The [OWE test](owe.py) connects to an AP that accepts only group 19.
+OWD retries after the AP rejects group 20, then exchanges traffic with
+the AP. Hostapd and OWD generate and process the Diffie-Hellman elements.
+
 The [ad-hoc tests](adhoc.py) check that two OWD interfaces join the same
 HT20 IBSS, report one another as connected peers, and notice a departure.
 They run with both an open network and a passphrase.

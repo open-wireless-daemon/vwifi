@@ -67,6 +67,7 @@ let
       ./owd.py
       ./namespaces.py
       ./adhoc.py
+      ./owe.py
       ./p2p.py
       ./mgmt.py
       ./dpp.py

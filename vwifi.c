@@ -190,6 +190,14 @@ struct vwifi_vif {
             bool roam_pending;
             unsigned long roam_due;
 
+            /* Association waiting for an AP or station userspace reply. */
+            struct vwifi_vif *pending_ap;
+            struct cfg80211_bss *pending_bss;
+            struct list_head pending_list;
+            struct delayed_work pending_work;
+            unsigned long pending_due;
+            bool pending_owe;
+
             /* For quickly finding the AP */
             struct vwifi_vif *ap;
         };
@@ -197,6 +205,7 @@ struct vwifi_vif {
         struct {
             bool ap_enabled;
             bool ap_control_port;
+            struct list_head pending_stations;
             bool privacy;
             bool hidden_ssid;
             struct list_head ap_list;
@@ -1701,6 +1710,7 @@ static void vwifi_purge_filters(struct vwifi_vif *vif)
 }
 
 static void vwifi_abort_scan(struct vwifi_vif *vif);
+static void vwifi_fail_connect(struct vwifi_vif *sta, int status);
 
 static int vwifi_ndo_stop(struct net_device *dev)
 {
@@ -1710,7 +1720,10 @@ static int vwifi_ndo_stop(struct net_device *dev)
     vwifi_mgmt_stop(&vif->mgmt);
     vwifi_abort_scan(vif);
     cancel_work_sync(&vif->cqm_work);
+    cancel_delayed_work_sync(&vif->pending_work);
     spin_lock_bh(&vif_list_lock);
+    if (vif->pending_ap)
+        vwifi_fail_connect(vif, WLAN_STATUS_UNSPECIFIED_FAILURE);
     vwifi_flush_frames(vif);
     spin_unlock_bh(&vif_list_lock);
     return 0;
@@ -2176,18 +2189,192 @@ static void vwifi_roamed(struct vwifi_vif *sta, struct cfg80211_bss *bss)
     cfg80211_roamed(sta->ndev, &info, GFP_ATOMIC);
 }
 
+/* Until userspace replies, this station is owned by the AP's pending
+ * list, separate from its connected stations. vif_list_lock protects both
+ * lists, the timeout and the BSS reference.
+ */
+static void vwifi_end_pending(struct vwifi_vif *sta)
+{
+    cancel_delayed_work(&sta->pending_work);
+    list_del_init(&sta->pending_list);
+    sta->pending_ap = NULL;
+    sta->pending_owe = false;
+    cfg80211_put_bss(sta->wdev.wiphy, sta->pending_bss);
+    sta->pending_bss = NULL;
+}
+
+static void vwifi_cancel_pending(struct vwifi_vif *sta)
+{
+    vwifi_end_pending(sta);
+    sta->sme_state = SME_DISCONNECTED;
+    kfree(sta->assoc_ie);
+    sta->assoc_ie = NULL;
+    sta->assoc_ie_len = 0;
+}
+
+static void vwifi_fail_connect(struct vwifi_vif *sta, int status)
+{
+    /* Forward an AP rejection verbatim. In particular, OWE may retry with
+     * another group after an unsupported-group rejection.
+     */
+    cfg80211_connect_bss(
+        sta->ndev, sta->pending_ap->bssid, NULL, sta->assoc_ie,
+        sta->assoc_ie_len, NULL, 0, status, GFP_ATOMIC,
+        sta->pending_owe ? NL80211_TIMEOUT_ASSOC : NL80211_TIMEOUT_AUTH);
+    vwifi_cancel_pending(sta);
+}
+
+static void vwifi_pending_timeout(struct work_struct *work)
+{
+    struct vwifi_vif *sta =
+        container_of(to_delayed_work(work), struct vwifi_vif, pending_work);
+
+    spin_lock_bh(&vif_list_lock);
+    /* A cancelled callback may race a new attempt by this station. */
+    if (sta->pending_ap && time_after_eq(jiffies, sta->pending_due))
+        vwifi_fail_connect(sta, -1);
+    spin_unlock_bh(&vif_list_lock);
+}
+
+static void vwifi_begin_pending(struct vwifi_vif *sta,
+                                struct vwifi_vif *ap,
+                                struct cfg80211_bss *bss)
+{
+    unsigned long timeout = msecs_to_jiffies(5000);
+
+    sta->sme_state = SME_CONNECTING;
+    sta->pending_ap = ap;
+    sta->pending_bss = bss;
+    list_add_tail(&sta->pending_list, &ap->pending_stations);
+    sta->pending_due = jiffies + timeout;
+    mod_delayed_work(system_wq, &sta->pending_work, timeout);
+}
+
+static void vwifi_associate(struct vwifi_vif *sta,
+                            struct vwifi_vif *ap,
+                            struct cfg80211_bss *bss,
+                            const u8 *resp_ie,
+                            size_t resp_ie_len)
+{
+    if (sta->ap) {
+        vwifi_unlink_sta(sta);
+        vwifi_link_sta(sta, ap);
+        vwifi_roamed(sta, bss);
+    } else {
+        vwifi_link_sta(sta, ap);
+        netif_carrier_on(sta->ndev);
+        cfg80211_connect_bss(sta->ndev, ap->bssid, bss, sta->assoc_ie,
+                             sta->assoc_ie_len, resp_ie, resp_ie_len,
+                             WLAN_STATUS_SUCCESS, GFP_ATOMIC,
+                             NL80211_TIMEOUT_UNSPECIFIED);
+    }
+    vwifi_new_sta(sta);
+    vwifi_check_cqm(sta);
+}
+
+static void vwifi_finish_connect(struct vwifi_vif *sta,
+                                 struct vwifi_vif *ap,
+                                 const u8 *resp_ie,
+                                 size_t len)
+{
+    struct cfg80211_bss *bss = sta->pending_bss;
+    u8 *combined = NULL;
+
+    if (vwifi_blocked(sta, ap) || vwifi_blocked(ap, sta)) {
+        vwifi_fail_connect(sta, -1);
+        return;
+    }
+
+    /* Per-station elements supplement the AP's common response template. */
+    if (!len) {
+        resp_ie = ap->beacon.assocresp_ies;
+        len = ap->beacon.assocresp_ies_len;
+    } else if (ap->beacon.assocresp_ies_len) {
+        combined = kmalloc(len + ap->beacon.assocresp_ies_len, GFP_ATOMIC);
+        if (!combined) {
+            vwifi_fail_connect(sta, WLAN_STATUS_UNSPECIFIED_FAILURE);
+            return;
+        }
+        memcpy(combined, resp_ie, len);
+        memcpy(combined + len, ap->beacon.assocresp_ies,
+               ap->beacon.assocresp_ies_len);
+        resp_ie = combined;
+        len += ap->beacon.assocresp_ies_len;
+    }
+
+    /* Transfer the BSS reference to cfg80211_connect_bss(). */
+    sta->pending_bss = NULL;
+    vwifi_end_pending(sta);
+    vwifi_associate(sta, ap, bss, resp_ie, len);
+    kfree(combined);
+}
+
+static void vwifi_start_owe(struct vwifi_vif *sta)
+{
+    struct cfg80211_update_owe_info info = {
+        .ie = sta->assoc_ie,
+        .ie_len = sta->assoc_ie_len,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+        .assoc_link_id = -1,
+#endif
+    };
+
+    sta->pending_owe = true;
+    ether_addr_copy(info.peer, sta->ndev->dev_addr);
+    cfg80211_update_owe_info_event(sta->pending_ap->ndev, &info, GFP_ATOMIC);
+}
+
+static int vwifi_update_owe_info(struct wiphy *wiphy,
+                                 struct net_device *ndev,
+                                 struct cfg80211_update_owe_info *info)
+{
+    struct vwifi_vif *ap = ndev_get_vwifi_vif(ndev);
+    struct vwifi_vif *sta;
+    int ret = -ENOENT;
+
+    spin_lock_bh(&vif_list_lock);
+    list_for_each_entry (sta, &ap->pending_stations, pending_list) {
+        if (!sta->pending_owe ||
+            !ether_addr_equal(info->peer, sta->ndev->dev_addr))
+            continue;
+        if (info->status)
+            vwifi_fail_connect(sta, info->status);
+        else if (!info->ie_len)
+            vwifi_fail_connect(sta, WLAN_STATUS_INVALID_IE);
+        else
+            vwifi_finish_connect(sta, ap, info->ie, info->ie_len);
+        ret = 0;
+        break;
+    }
+    spin_unlock_bh(&vif_list_lock);
+    return ret;
+}
+
 static int vwifi_local_connect(struct vwifi_vif *sta,
                                struct cfg80211_connect_params *sme)
 {
     struct cfg80211_bss *bss;
     struct vwifi_vif *ap;
     int err = 0;
+    bool owe = sme->crypto.n_akm_suites &&
+               sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_OWE;
     u8 *ie = sme->ie_len ? kmemdup(sme->ie, sme->ie_len, GFP_KERNEL) : NULL;
 
     if (!ie && sme->ie_len)
         return -ENOMEM;
 
     spin_lock_bh(&vif_list_lock);
+    if (sta->pending_ap) {
+        err = -EBUSY;
+        goto out;
+    }
+    if (owe && (!sme->ie_len || sta->ap)) {
+        /* An asynchronous failure would also clear the current connection
+         * in cfg80211. Reject that reassociation before changing any state.
+         */
+        err = sta->ap ? -EOPNOTSUPP : -EINVAL;
+        goto out;
+    }
     if (sta->ap &&
         (!sme->prev_bssid || !ether_addr_equal(sta->bssid, sme->prev_bssid))) {
         err = -EISCONN;
@@ -2229,20 +2416,13 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     sta->control_port = sme->crypto.control_port;
     sta->ssid_len = sme->ssid_len;
     memcpy(sta->ssid, sme->ssid, sme->ssid_len);
-    if (sta->ap) {
-        vwifi_unlink_sta(sta);
-        vwifi_link_sta(sta, ap);
-        vwifi_roamed(sta, bss);
+    if (owe) {
+        vwifi_begin_pending(sta, ap, bss);
+        vwifi_start_owe(sta);
     } else {
-        vwifi_link_sta(sta, ap);
-        netif_carrier_on(sta->ndev);
-        cfg80211_connect_bss(sta->ndev, ap->bssid, bss, sta->assoc_ie,
-                             sta->assoc_ie_len, ap->beacon.assocresp_ies,
-                             ap->beacon.assocresp_ies_len, WLAN_STATUS_SUCCESS,
-                             GFP_ATOMIC, NL80211_TIMEOUT_UNSPECIFIED);
+        vwifi_associate(sta, ap, bss, ap->beacon.assocresp_ies,
+                        ap->beacon.assocresp_ies_len);
     }
-    vwifi_new_sta(sta);
-    vwifi_check_cqm(sta);
 out:
     spin_unlock_bh(&vif_list_lock);
     kfree(ie);
@@ -2352,6 +2532,8 @@ static int vwifi_disconnect(struct wiphy *wiphy,
 
     if (!READ_ONCE(vwifi_virtio_enabled)) {
         spin_lock_bh(&vif_list_lock);
+        if (vif->pending_ap)
+            vwifi_fail_connect(vif, WLAN_STATUS_UNSPECIFIED_FAILURE);
         if (vif->ap)
             vwifi_disconnect_sta(vif, reason_code, true);
         spin_unlock_bh(&vif_list_lock);
@@ -2567,6 +2749,9 @@ static void vwifi_init_vif(struct vwifi_vif *vif,
     mutex_init(&vif->bss_sta_table_lock);
     INIT_LIST_HEAD(&vif->bss_list);
     INIT_LIST_HEAD(&vif->ap_list);
+    INIT_LIST_HEAD(&vif->pending_list);
+    INIT_LIST_HEAD(&vif->pending_stations);
+    INIT_DELAYED_WORK(&vif->pending_work, vwifi_pending_timeout);
     INIT_LIST_HEAD(&vif->ibss_list);
     INIT_LIST_HEAD(&vif->ibss_peers);
     INIT_DELAYED_WORK(&vif->ibss_work, vwifi_ibss_work);
@@ -2874,6 +3059,8 @@ static int vwifi_stop_ap(struct wiphy *wiphy, struct net_device *ndev)
     spin_lock_bh(&vif_list_lock);
     vif->ap_enabled = false;
     list_del_init(&vif->ap_list);
+    list_for_each_entry_safe (pos, safe, &vif->pending_stations, pending_list)
+        vwifi_fail_connect(pos, -1);
     vwifi_expire_ap(vif);
     list_for_each_entry_safe (pos, safe, &vif->bss_list, bss_list)
         vwifi_disconnect_sta(pos, WLAN_REASON_DEAUTH_LEAVING, false);
@@ -3380,6 +3567,7 @@ static struct cfg80211_ops vwifi_cfg_ops = {
     .set_cqm_rssi_range_config = vwifi_set_cqm_rssi_range_config,
     .connect = vwifi_connect,
     .disconnect = vwifi_disconnect,
+    .update_owe_info = vwifi_update_owe_info,
     .get_station = vwifi_get_station,
     .dump_station = vwifi_dump_station,
     .start_ap = vwifi_start_ap,
