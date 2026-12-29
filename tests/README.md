@@ -121,6 +121,14 @@ waits for that station deletion or until 100 ms after departure before
 adding the station again. OWE and external SAE already wait for an AP
 reply during setup.
 
+On Linux 6.12.121 the P2P client can still fail to rejoin after WPS.
+OWD can send the next connection request before cfg80211 processes the
+disconnect. In that case OWD logs `p2p_netdev_connect_cb() result: 2`
+before the disconnect notification and the kernel's `cfg80211:rdev_connect`
+tracepoint shows only the WPS connection. Linux commit `145e565664c7`
+processes pending events before a new connection request. The test
+requires a successful rejoin on every kernel.
+
 The guest has no external network interface. It enables AF_ALG for OWD on
 kernels that restrict it by default.
 
