@@ -124,6 +124,8 @@ enum sme_state { SME_DISCONNECTED, SME_CONNECTING, SME_CONNECTED };
 
 struct vwifi_beacon {
     u16 capability;
+    size_t assocresp_ies_len;
+    u8 assocresp_ies[IEEE80211_MAX_DATA_LEN];
     u32 len;
     size_t head_len;
     u8 ies[IE_MAX_LEN];
@@ -759,7 +761,8 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
     }
     if (beacon->tail)
         tail = beacon->tail_len;
-    if (head > IE_MAX_LEN || tail > IE_MAX_LEN - head)
+    if (head > IE_MAX_LEN || tail > IE_MAX_LEN - head ||
+        beacon->assocresp_ies_len > sizeof(bcn->assocresp_ies))
         return -EMSGSIZE;
 
     /* hostapd may supply both forms. The complete template already
@@ -781,6 +784,13 @@ static int vwifi_set_beacon(struct vwifi_vif *vif,
         if (bcn->probe_extra_len)
             memcpy(bcn->probe_extra, beacon->proberesp_ies,
                    bcn->probe_extra_len);
+    }
+
+    if (beacon->assocresp_ies || !vif->ap_enabled) {
+        bcn->assocresp_ies_len = beacon->assocresp_ies_len;
+        if (bcn->assocresp_ies_len)
+            memcpy(bcn->assocresp_ies, beacon->assocresp_ies,
+                   bcn->assocresp_ies_len);
     }
 
     if (beacon->tail)
@@ -2154,6 +2164,8 @@ static void vwifi_roamed(struct vwifi_vif *sta, struct cfg80211_bss *bss)
     struct cfg80211_roam_info info = {
         .req_ie = sta->assoc_ie,
         .req_ie_len = sta->assoc_ie_len,
+        .resp_ie = sta->ap->beacon.assocresp_ies,
+        .resp_ie_len = sta->ap->beacon.assocresp_ies_len,
     };
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
@@ -2225,7 +2237,8 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         vwifi_link_sta(sta, ap);
         netif_carrier_on(sta->ndev);
         cfg80211_connect_bss(sta->ndev, ap->bssid, bss, sta->assoc_ie,
-                             sta->assoc_ie_len, NULL, 0, WLAN_STATUS_SUCCESS,
+                             sta->assoc_ie_len, ap->beacon.assocresp_ies,
+                             ap->beacon.assocresp_ies_len, WLAN_STATUS_SUCCESS,
                              GFP_ATOMIC, NL80211_TIMEOUT_UNSPECIFIED);
     }
     vwifi_new_sta(sta);
