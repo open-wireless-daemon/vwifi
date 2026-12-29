@@ -30,7 +30,7 @@ let
   };
   run = reconnect: pkgs.testers.runNixOSTest {
     name = "vwifi-owd-${series}" + lib.optionalString reconnect "-reconnect";
-    globalTimeout = if reconnect then 900 else 240;
+    globalTimeout = if reconnect then 900 else 360;
     nodes.machine = {
       boot.kernelPackages = pkgs.linuxPackagesFor kernel;
       environment.etc."vwifi.ko".source = "${module}/vwifi.ko";

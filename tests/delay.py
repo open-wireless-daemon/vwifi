@@ -9,20 +9,20 @@ try:
         mac = machine.succeed("cat /sys/class/net/vw1/address").strip()
         action = (f"wpa_cli -i vw0 raw MGMT_TX {mac} ff:ff:ff:ff:ff:ff "
                   "freq=2412 wait_time=0 action=040902000001")
-        control("mgmt_filter vw_phy0 vw_phy1 d0 2 24 040902000001 delay=1200")
-        machine.succeed("iw dev vw1 roc start 2412 5000")
-        for i in (1, 2, 3):
-            machine.succeed(f"{action}{i:02x} | grep OK")
+        control("mgmt_filter vw_phy0 vw_phy1 d0 2 24 040902000001 delay=1200 action=drop_ack")
+        control("mgmt_filter vw_phy0 vw_phy1 d0 1 30 04 delay=60000")
+        # Send the burst inside the guest to avoid a round trip to the
+        # VM driver between frames.
+        machine.succeed("iw dev vw1 roc start 2412 5000 && " +
+                        " && ".join(f"{action}{i:02x} | grep OK" for i in (1, 2, 3, 4)))
         wait("journalctl -u delay-rx | grep '04 09 02 00 00 01 02'")
         rx = machine.succeed("journalctl -u delay-rx -o cat")
         # The third frame overtakes both delayed frames. The first two
         # must still arrive in transmit order.
         order = [rx.index(f"04 09 02 00 00 01 {i:02x}") for i in (3, 1, 2)]
         assert order == sorted(order), rx
-        check_tx_status(machine.succeed("journalctl -u delay-tx -o cat"), [1, 1, 1])
-        control("mgmt_filter vw_phy0 vw_phy1 d0 1 delay=60000")
-        machine.succeed(f"{action}04 | grep OK")
-        wait("journalctl -u delay-tx | grep -c 'Frame TX status event' | grep -x 4")
+        check_tx_status(machine.succeed("journalctl -u delay-tx -o cat"), [0, 0, 1, 1])
+        machine.succeed(f"grep -Fx 'mgmt_filter vw_phy0 vw_phy1 d0 0 30 04 action=pass delay=60000' {ctl}")
         # The receiver goes away while a frame is still queued.
         control("del vw_phy1")
         machine.succeed("systemctl stop delay-tx", "rmmod vwifi")
@@ -41,12 +41,14 @@ EOF""", "systemd-run --unit=delay-ap hostapd /tmp/delay-ap.conf")
         mac = machine.succeed("cat /sys/class/net/vw1/address").strip()
         connect = "iw dev vw1 connect vwifi-delay 2412"
         kick = f"iw dev vw0 station del {mac} subtype 12 reason-code 4"
-        control("mgmt_filter vw_phy1 vw_phy0 00 2 delay=1000")
-        machine.succeed(connect, "iw dev vw1 link | grep 'Not connected'", kick)
-        machine.succeed(connect, "iw dev vw1 link | grep 'Not connected'")
+        # The first request must stay pending until the AP rejects it.
+        control("mgmt_filter vw_phy1 vw_phy0 00 1 delay=60000")
+        machine.succeed(f"{connect} && iw dev vw1 link | grep 'Not connected' && {kick}")
+        control("mgmt_filter vw_phy1 vw_phy0 00 1 delay=3000")
+        machine.succeed(f"{connect} && iw dev vw1 link | grep 'Not connected'")
         wait(f"iw dev vw1 link | grep 'Connected to {ap0}'")
-        control("mgmt_filter vw_phy0 vw_phy1 c0 1 delay=1000")
-        machine.succeed(kick, f"iw dev vw1 link | grep 'Connected to {ap0}'")
+        control("mgmt_filter vw_phy0 vw_phy1 c0 1 delay=3000")
+        machine.succeed(f"{kick} && iw dev vw1 link | grep 'Connected to {ap0}'")
         wait("iw dev vw1 link | grep 'Not connected'")
         machine.succeed("systemctl stop delay-ap", "rmmod vwifi")
         machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
