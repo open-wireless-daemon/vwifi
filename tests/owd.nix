@@ -69,6 +69,7 @@ let
       ./adhoc.py
       ./p2p.py
       ./mgmt.py
+      ./dpp.py
     ];
   };
 in {

@@ -40,6 +40,10 @@ expiry and cancellation. Each interface can listen on one temporary
 channel for up to five seconds. Management frames stay within the
 creating namespace's group.
 
+The [DPP test](dpp.py) drops the first Authentication Response, checks
+OWD's retry, and verifies that provisioning by wpa_supplicant leads to a
+connection to the configured WPA2 network.
+
 The [ad-hoc tests](adhoc.py) check that two OWD interfaces join the same
 HT20 IBSS, report one another as connected peers, and notice a departure.
 They run with both an open network and a passphrase.
