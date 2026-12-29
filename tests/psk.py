@@ -51,6 +51,7 @@ with subtest("Offload the WPA2-PSK handshake to the station radio"):
         machine.succeed("systemctl stop owd psk0 psk2 psk-events",
                         "ip netns del psk0", "ip netns del psk2", "rmmod vwifi")
         machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
+        machine.fail("dmesg | grep 'vwifi_pending_timeout .*deprecated workqueue'")
     except Exception:
         print(machine.execute("journalctl -b -u owd -u psk0 -u psk2 -u psk-events; "
                               "iw dev; iw dev vw1 link; dmesg | tail -40")[1])

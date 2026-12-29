@@ -3615,6 +3615,17 @@ static void vwifi_fail_connect(struct vwifi_vif *sta, int status)
     vwifi_cancel_pending(sta);
 }
 
+static void vwifi_set_pending_timeout(struct vwifi_vif *sta,
+                                      unsigned long delay)
+{
+    sta->pending_due = jiffies + delay;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+    mod_delayed_work(system_percpu_wq, &sta->pending_work, delay);
+#else
+    mod_delayed_work(system_wq, &sta->pending_work, delay);
+#endif
+}
+
 static void vwifi_begin_pending(struct vwifi_vif *sta,
                                 struct vwifi_vif *ap,
                                 struct cfg80211_bss *bss,
@@ -3624,8 +3635,7 @@ static void vwifi_begin_pending(struct vwifi_vif *sta,
     sta->pending_ap = ap;
     sta->pending_bss = bss;
     list_add_tail(&sta->pending_list, &ap->pending_stations);
-    sta->pending_due = jiffies + timeout;
-    mod_delayed_work(system_wq, &sta->pending_work, timeout);
+    vwifi_set_pending_timeout(sta, timeout);
 }
 
 /* Offload makes a successful CONNECT or ROAM the end of the handshake.
@@ -3643,9 +3653,7 @@ static void vwifi_psk_begin(struct vwifi_vif *sta,
     psk->roaming = roaming;
     sta->sta_authorized = sta->ap_authorized = false;
     sta->sme_state = SME_CONNECTING;
-    delay += msecs_to_jiffies(5000);
-    sta->pending_due = jiffies + delay;
-    mod_delayed_work(system_wq, &sta->pending_work, delay);
+    vwifi_set_pending_timeout(sta, delay + msecs_to_jiffies(5000));
 }
 
 /* Until both the station and target accept reassociation, ordinary data
