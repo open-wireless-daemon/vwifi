@@ -2391,7 +2391,7 @@ static struct wiphy *vwifi_cfg80211_add(void)
      */
     wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 
-    wiphy->flags |= WIPHY_FLAG_NETNS_OK;
+    wiphy->flags |= WIPHY_FLAG_NETNS_OK | WIPHY_FLAG_HAVE_AP_SME;
 
     wiphy->cipher_suites = vwifi_cipher_suites;
     wiphy->n_cipher_suites = ARRAY_SIZE(vwifi_cipher_suites);
