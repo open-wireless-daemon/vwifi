@@ -62,6 +62,7 @@ let
       ./owd.py
       ./namespaces.py
       ./adhoc.py
+      ./mgmt.py
     ];
   };
 in {

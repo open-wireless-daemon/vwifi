@@ -1,0 +1,66 @@
+# Exercise the real userspace MLME clients with firmware roaming disabled.
+machine.succeed("insmod /etc/vwifi.ko station=3", "systemd-run --unit=mgmt-events iw event")
+try:
+    with subtest("Hostapd directs OWD to another BSS over an Action frame"):
+        for index, channel in [(0, 1), (2, 6)]:
+            machine.succeed(f"""cat >/tmp/btm{index}.conf <<EOF
+interface=vw{index}
+driver=nl80211
+ctrl_interface=/run/hostapd
+hw_mode=g
+channel={channel}
+ssid=vwifi-btm
+bss_transition=1
+EOF""")
+            machine.succeed(f"systemd-run --unit=btm{index} hostapd /tmp/btm{index}.conf")
+            wait(f"journalctl -u btm{index} | grep AP-ENABLED")
+        control("signal vw_phy1 vw_phy0 -35")
+        control("signal vw_phy1 vw_phy2 -55")
+        machine.succeed("systemctl start owd")
+        wait("iwctl station vw1 show")
+        machine.succeed("iwctl station vw1 scan")
+        wait("iwctl station vw1 get-networks | grep vwifi-btm")
+        machine.succeed("timeout 20 iwctl station vw1 connect vwifi-btm")
+        wait(f"iw dev vw1 link | grep 'Connected to {ap0}'")
+        client_mac = machine.succeed("cat /sys/class/net/vw1/address").strip()
+        wait(f"hostapd_cli -i vw0 sta {client_mac} | grep AUTHORIZED")
+        machine.succeed(f"hostapd_cli -i vw0 bss_tm_req {client_mac} "
+                        f"disassoc_imminent=1 pref=1 neighbor={ap2},143,81,6,6 | grep OK")
+        wait("journalctl -u mgmt-events | grep 'vw0 .*mgmt TX status .*: acked'")
+        wait(f"journalctl -u owd | grep 'BSS transition received from AP: {ap0}'")
+        wait(f"iw dev vw1 link | grep 'Connected to {ap2}'")
+        wait("iwctl station vw1 show | grep -E 'State +connected'")
+        wait(f"hostapd_cli -i vw2 sta {client_mac} | grep AUTHORIZED")
+        machine.fail(f"iw dev vw0 station get {client_mac}")
+        machine.succeed("systemctl stop owd btm0 btm2", "rmmod vwifi")
+
+    with subtest("An idle station receives a Public Action frame only on its temporary channel"):
+        machine.succeed("insmod /etc/vwifi.ko station=2", "ip link set vw1 up")
+        # Force wpa_supplicant to request and cancel a separate stay on the
+        # channel instead of using the driver's off-channel TX wait.
+        machine.succeed("systemd-run --unit=mgmt-tx wpa_supplicant -d -Dnl80211 "
+                        "-i vw0 -C /run/wpa_supplicant -p no_offchannel_tx=1")
+        wait("wpa_cli -i vw0 ping | grep PONG")
+        machine.succeed("systemd-run --unit=mgmt-rx iw dev vw1 mgmt dump "
+                        "frame d0 04:09:02:00:00:01 count 1")
+        machine.succeed("iw dev vw1 roc start 2437 150")
+        wait("journalctl -u mgmt-events | grep 'vw1 .*remain on freq 2437 (150ms,'")
+        wait("journalctl -u mgmt-events | grep 'vw1 .*done with remain on freq 2437'")
+        rx_mac = machine.succeed("cat /sys/class/net/vw1/address").strip()
+        send_action = f"wpa_cli -i vw0 raw MGMT_TX {rx_mac} ff:ff:ff:ff:ff:ff"
+        machine.succeed("iw dev vw1 roc start 2412 5000",
+                        f"{send_action} freq=2412 wait_time=5000 action=040902000001aabb | grep OK")
+        wait("journalctl -u mgmt-tx | grep 'MGMT-TX-STATUS freq=2412 .*result=SUCCESS'")
+        machine.succeed("wpa_cli -i vw0 raw MGMT_TX_DONE | grep OK")
+        wait("journalctl -u mgmt-tx | grep 'Cancel remain-on-channel with cookie'")
+        wait("journalctl -u mgmt-tx | grep 'Remain-on-channel event (cancel=1 freq=2412 .*match'")
+        wait("journalctl -u mgmt-rx | grep 'freq 2412 MHz'")
+        wait("journalctl -u mgmt-rx | grep '04 09 02 00 00 01 aa bb'")
+        machine.succeed(f"{send_action} freq=2462 wait_time=150 action=040902000001ccdd | grep OK")
+        wait("journalctl -u mgmt-tx | grep 'MGMT-TX-STATUS freq=2462 .*result=NO_ACK'")
+        machine.succeed("systemctl stop mgmt-tx mgmt-events", "rmmod vwifi")
+        machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
+except Exception:
+    print(machine.execute("journalctl -b -u owd -u btm0 -u btm2 -u mgmt-events "
+                          "-u mgmt-tx -u mgmt-rx --no-pager; iw dev; dmesg | tail -60")[1])
+    raise

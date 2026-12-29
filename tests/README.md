@@ -30,7 +30,20 @@ AP shutdown, radio removal during a scan and hidden SSID discovery.
 
 A third AP requires management frame protection. OWD and hostapd negotiate it
 and install management keys, which vwifi accepts without retaining them.
-The driver does not transmit or protect management frames.
+The driver passes management frames between local radios through nl80211.
+It does not encrypt data or generate or check management integrity codes.
+
+The [management tests](mgmt.py) send a BSS Transition Management Request
+from hostapd to OWD, then verify the reassociation. They also check
+off-channel Action frame delivery, transmit status, remain-on-channel
+expiry and cancellation. Each interface can listen on one temporary
+channel for up to five seconds. Management frames stay within the
+creating namespace's group.
+
+The [ad-hoc tests](adhoc.py) check that two OWD interfaces join the same
+HT20 IBSS, report one another as connected peers, and notice a departure.
+They run with both an open network and a passphrase.
+
 The guest has no external network interface. It enables AF_ALG for OWD on
 kernels that restrict it by default.
 

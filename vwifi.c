@@ -74,6 +74,7 @@ static const struct {
  * lifetime, including when a wiphy moves to a different namespace.
  */
 struct vwifi_group {
+    struct list_head mgmt;
     struct list_head ap_list;
     struct list_head ibss_list;
     struct list_head signals;
@@ -96,6 +97,25 @@ static struct vwifi_group *vwifi_group(struct net *net)
 static LIST_HEAD(vwifi_radios);
 static DEFINE_SPINLOCK(vif_list_lock);
 
+/* Frame registrations and off-channel requests are per wdev.
+ * All endpoint state and the group's endpoint list use vif_list_lock.
+ */
+struct vwifi_mgmt {
+    struct list_head list;
+    struct vwifi_vif *vif;
+    struct wireless_dev *wdev;
+    u32 rx_stypes, mcast_stypes;
+    bool running;
+
+    struct timer_list timer;
+    struct ieee80211_channel *roc_chan;
+    u64 roc_cookie;
+    unsigned int roc_duration;
+    unsigned long roc_due;
+    struct list_head tx_queue;
+    unsigned int pending;
+};
+
 /* SME stands for "station management entity" */
 enum sme_state { SME_DISCONNECTED, SME_CONNECTING, SME_CONNECTED };
 
@@ -105,6 +125,7 @@ enum sme_state { SME_DISCONNECTED, SME_CONNECTING, SME_CONNECTED };
  */
 struct vwifi_vif {
     struct wireless_dev wdev;
+    struct vwifi_mgmt mgmt;
     struct vwifi_group *group;
     struct net_device *ndev;
     struct net_device_stats stats;
@@ -946,12 +967,396 @@ static enum hrtimer_restart vwifi_beacon(struct hrtimer *timer)
     return HRTIMER_RESTART;
 }
 
+/* A queued frame stays on the list for its optional response window. */
+struct vwifi_mgmt_frame {
+    struct list_head list;
+    struct ieee80211_channel *chan;
+    u64 cookie;
+    unsigned long due;
+    unsigned int wait;
+    bool sent, no_ack;
+    size_t len;
+    u8 buf[];
+};
+
+#define VWIFI_MGMT_MAX_PENDING 64
+
+/* Raw management transport. cfg80211 checks the sender and matches RX
+ * registrations, including their individual frame body prefixes.
+ */
+static const struct ieee80211_txrx_stypes
+    vwifi_mgmt_stypes[NUM_NL80211_IFTYPES] = {
+        [NL80211_IFTYPE_STATION] = {.tx = 0xffff, .rx = 0xffff},
+        [NL80211_IFTYPE_AP] = {.tx = 0xffff, .rx = 0xffff},
+        [NL80211_IFTYPE_ADHOC] = {.tx = 0xffff, .rx = 0xffff},
+        [NL80211_IFTYPE_P2P_DEVICE] = {.tx = 0xffff, .rx = 0xffff},
+        [NL80211_IFTYPE_P2P_CLIENT] = {.tx = 0xffff, .rx = 0xffff},
+        [NL80211_IFTYPE_P2P_GO] = {.tx = 0xffff, .rx = 0xffff},
+};
+
+static struct vwifi_mgmt *vwifi_wdev_mgmt(struct wireless_dev *wdev)
+{
+    return &wdev_get_vwifi_vif(wdev)->mgmt;
+}
+
+static void vwifi_update_mgmt_frame_registrations(struct wiphy *wiphy,
+                                                  struct wireless_dev *wdev,
+                                                  struct mgmt_frame_regs *upd)
+{
+    struct vwifi_mgmt *mgmt = vwifi_wdev_mgmt(wdev);
+
+    spin_lock_bh(&vif_list_lock);
+    mgmt->rx_stypes = upd->interface_stypes;
+    mgmt->mcast_stypes = upd->interface_mcast_stypes;
+    spin_unlock_bh(&vif_list_lock);
+}
+
+/* Independent ROC and TX cookies can share one temporary channel. */
+static struct ieee80211_channel *vwifi_mgmt_dwell(struct vwifi_mgmt *mgmt)
+{
+    struct vwifi_mgmt_frame *tx;
+
+    if (mgmt->roc_chan)
+        return mgmt->roc_chan;
+    list_for_each_entry (tx, &mgmt->tx_queue, list) {
+        if (tx->wait)
+            return tx->chan;
+    }
+    return NULL;
+}
+
+static struct ieee80211_channel *vwifi_mgmt_channel(struct vwifi_mgmt *mgmt)
+{
+    struct ieee80211_channel *chan = vwifi_mgmt_dwell(mgmt);
+    struct vwifi_vif *vif = mgmt->vif;
+
+    if (chan || !mgmt->wdev->netdev)
+        return chan;
+    if (vif->ap_enabled)
+        return vif->channel;
+    /* A pending transmission must never retain a peer's channel pointer. */
+    if (vif->ap)
+        return ieee80211_get_channel(mgmt->wdev->wiphy,
+                                     vif->ap->channel->center_freq);
+    if (!list_empty(&vif->ibss_list))
+        return vif->ibss_chandef.chan;
+    return NULL;
+}
+
+static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
+                               const struct vwifi_mgmt_frame *tx)
+{
+    const struct ieee80211_mgmt *hdr = (const void *) tx->buf;
+    bool multicast = is_multicast_ether_addr(hdr->da);
+    u16 stype = le16_to_cpu(hdr->frame_control) & IEEE80211_FCTL_STYPE;
+    struct vwifi_mgmt *dst;
+    bool ack = false;
+
+    list_for_each_entry (dst, &src->vif->group->mgmt, list) {
+        struct ieee80211_channel *chan;
+        int dbm;
+
+        if (!dst->running || src->wdev->wiphy == dst->wdev->wiphy)
+            continue;
+        if (!multicast && !ether_addr_equal(hdr->da, wdev_address(dst->wdev)))
+            continue;
+        chan = vwifi_mgmt_channel(dst);
+        if (!chan || chan->center_freq != tx->chan->center_freq ||
+            vwifi_blocked(src->vif, dst->vif))
+            continue;
+
+        /* A radio ACKs addressed frames independently of userspace watches. */
+        if (!multicast && !vwifi_blocked(dst->vif, src->vif))
+            ack = true;
+        if (!(dst->rx_stypes & BIT(stype >> 4)))
+            continue;
+        if (multicast && stype == IEEE80211_STYPE_ACTION &&
+            !(dst->mcast_stypes & BIT(stype >> 4)))
+            continue;
+
+        dbm = dst->vif->ap_enabled ? vwifi_signal(src->vif, dst->vif)
+                                   : vwifi_signal(dst->vif, src->vif);
+        cfg80211_rx_mgmt(dst->wdev, chan->center_freq, dbm, tx->buf, tx->len,
+                         0);
+    }
+    return ack;
+}
+
+static void vwifi_roc_expired(struct vwifi_mgmt *mgmt)
+{
+    cfg80211_remain_on_channel_expired(mgmt->wdev, mgmt->roc_cookie,
+                                       mgmt->roc_chan, GFP_ATOMIC);
+    mgmt->roc_chan = NULL;
+}
+
+static void vwifi_mgmt_free_tx(struct vwifi_mgmt *mgmt,
+                               struct vwifi_mgmt_frame *tx)
+{
+    list_del(&tx->list);
+    mgmt->pending--;
+    kfree(tx);
+}
+
+static void vwifi_mgmt_end_wait(struct vwifi_mgmt *mgmt,
+                                struct vwifi_mgmt_frame *tx)
+{
+    cfg80211_tx_mgmt_expired(mgmt->wdev, tx->cookie, tx->chan, GFP_ATOMIC);
+    tx->wait = 0;
+}
+
+/* Start ROC and transmit asynchronously so the request can return its cookie
+ * before the corresponding events. Cancellation and expiry serialize here.
+ */
+static void vwifi_mgmt_timer(struct timer_list *timer)
+{
+    struct vwifi_mgmt *mgmt = container_of(timer, struct vwifi_mgmt, timer);
+    struct vwifi_mgmt_frame *tx, *tmp;
+    unsigned long now;
+
+    spin_lock(&vif_list_lock);
+    now = jiffies;
+    if (mgmt->roc_chan && time_after_eq(now, mgmt->roc_due)) {
+        if (mgmt->roc_duration) {
+            cfg80211_ready_on_channel(mgmt->wdev, mgmt->roc_cookie,
+                                      mgmt->roc_chan, mgmt->roc_duration,
+                                      GFP_ATOMIC);
+            mgmt->roc_due = now + msecs_to_jiffies(mgmt->roc_duration);
+            mgmt->roc_duration = 0;
+        } else {
+            vwifi_roc_expired(mgmt);
+        }
+    }
+    if (mgmt->roc_chan)
+        timer_reduce(timer, mgmt->roc_due);
+
+    list_for_each_entry_safe (tx, tmp, &mgmt->tx_queue, list) {
+        if (time_before(now, tx->due)) {
+            timer_reduce(timer, tx->due);
+            continue;
+        }
+        if (!tx->sent) {
+            bool ack = vwifi_mgmt_deliver(mgmt, tx);
+
+            if (!tx->no_ack)
+                cfg80211_mgmt_tx_status(mgmt->wdev, tx->cookie, tx->buf,
+                                        tx->len, ack, GFP_ATOMIC);
+            tx->sent = true;
+            if (tx->wait) {
+                tx->due = now + msecs_to_jiffies(tx->wait);
+                timer_reduce(timer, tx->due);
+                continue;
+            }
+        } else {
+            vwifi_mgmt_end_wait(mgmt, tx);
+        }
+        vwifi_mgmt_free_tx(mgmt, tx);
+    }
+    spin_unlock(&vif_list_lock);
+}
+
+static void vwifi_mgmt_init(struct vwifi_mgmt *mgmt,
+                            struct vwifi_vif *vif,
+                            struct wireless_dev *wdev)
+{
+    mgmt->wdev = wdev;
+    mgmt->vif = vif;
+    timer_setup(&mgmt->timer, vwifi_mgmt_timer, 0);
+    INIT_LIST_HEAD(&mgmt->tx_queue);
+    spin_lock_bh(&vif_list_lock);
+    list_add_tail(&mgmt->list, &vif->group->mgmt);
+    spin_unlock_bh(&vif_list_lock);
+}
+
+static void vwifi_mgmt_start(struct vwifi_mgmt *mgmt)
+{
+    spin_lock_bh(&vif_list_lock);
+    mgmt->running = true;
+    spin_unlock_bh(&vif_list_lock);
+}
+
+static void vwifi_mgmt_stop(struct vwifi_mgmt *mgmt)
+{
+    struct vwifi_mgmt_frame *tx, *tmp;
+
+    spin_lock_bh(&vif_list_lock);
+    mgmt->running = false;
+    if (mgmt->roc_chan)
+        vwifi_roc_expired(mgmt);
+    list_for_each_entry_safe (tx, tmp, &mgmt->tx_queue, list) {
+        if (!tx->sent && !tx->no_ack)
+            cfg80211_mgmt_tx_status(mgmt->wdev, tx->cookie, tx->buf, tx->len,
+                                    false, GFP_ATOMIC);
+        if (tx->wait)
+            vwifi_mgmt_end_wait(mgmt, tx);
+        vwifi_mgmt_free_tx(mgmt, tx);
+    }
+    spin_unlock_bh(&vif_list_lock);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 84)
+    timer_delete_sync(&mgmt->timer);
+#else
+    del_timer_sync(&mgmt->timer);
+#endif
+}
+
+static void vwifi_mgmt_deinit(struct vwifi_mgmt *mgmt)
+{
+    vwifi_mgmt_stop(mgmt);
+    spin_lock_bh(&vif_list_lock);
+    list_del(&mgmt->list);
+    spin_unlock_bh(&vif_list_lock);
+}
+
+/* cfg80211 assigns both cookies starting with Linux 7.3. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
+static atomic64_t vwifi_next_cookie = ATOMIC64_INIT(0);
+#endif
+
+static int vwifi_remain_on_channel(struct wiphy *wiphy,
+                                   struct wireless_dev *wdev,
+                                   struct ieee80211_channel *chan,
+                                   unsigned int duration,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+                                   u64 cookie,
+                                   const u8 *rx_addr)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+                                   u64 *cookie,
+                                   const u8 *rx_addr)
+#else
+                                   u64 *cookie)
+#endif
+{
+    struct vwifi_mgmt *mgmt = vwifi_wdev_mgmt(wdev);
+    struct ieee80211_channel *dwell;
+    int ret = 0;
+
+    if (READ_ONCE(vwifi_virtio_enabled))
+        return -EOPNOTSUPP;
+    spin_lock_bh(&vif_list_lock);
+    dwell = vwifi_mgmt_dwell(mgmt);
+    if (!mgmt->running) {
+        ret = -ENETDOWN;
+    } else if (mgmt->roc_chan || (dwell && dwell != chan)) {
+        ret = -EBUSY;
+    } else {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+        mgmt->roc_cookie = cookie;
+#else
+        mgmt->roc_cookie = *cookie = atomic64_inc_return(&vwifi_next_cookie);
+#endif
+        mgmt->roc_chan = chan;
+        mgmt->roc_duration = duration;
+        mgmt->roc_due = jiffies + 1;
+        timer_reduce(&mgmt->timer, mgmt->roc_due);
+    }
+    spin_unlock_bh(&vif_list_lock);
+    return ret;
+}
+
+static int vwifi_cancel_remain_on_channel(struct wiphy *wiphy,
+                                          struct wireless_dev *wdev,
+                                          u64 cookie)
+{
+    struct vwifi_mgmt *mgmt = vwifi_wdev_mgmt(wdev);
+    int ret = -ENOENT;
+
+    spin_lock_bh(&vif_list_lock);
+    if (mgmt->roc_chan && mgmt->roc_cookie == cookie) {
+        vwifi_roc_expired(mgmt);
+        ret = 0;
+    }
+    spin_unlock_bh(&vif_list_lock);
+    return ret;
+}
+
+static int vwifi_mgmt_tx(struct wiphy *wiphy,
+                         struct wireless_dev *wdev,
+                         struct cfg80211_mgmt_tx_params *params,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+                         u64 cookie)
+#else
+                         u64 *cookie)
+#endif
+{
+    const struct ieee80211_mgmt *hdr = (const void *) params->buf;
+    struct vwifi_mgmt *mgmt = vwifi_wdev_mgmt(wdev);
+    struct ieee80211_channel *chan, *dwell;
+    struct vwifi_mgmt_frame *tx;
+    int ret = 0;
+
+    if (READ_ONCE(vwifi_virtio_enabled))
+        return -EOPNOTSUPP;
+    if (params->len < DOT11_MGMT_HDR_LEN ||
+        params->len < ieee80211_hdrlen(hdr->frame_control))
+        return -EINVAL;
+
+    tx = kzalloc(struct_size(tx, buf, params->len), GFP_KERNEL);
+    if (!tx)
+        return -ENOMEM;
+    tx->no_ack = params->dont_wait_for_ack;
+    tx->wait = params->wait;
+    tx->len = params->len;
+    memcpy(tx->buf, params->buf, tx->len);
+
+    spin_lock_bh(&vif_list_lock);
+    dwell = vwifi_mgmt_dwell(mgmt);
+    chan = params->chan ?: vwifi_mgmt_channel(mgmt);
+    if (!mgmt->running)
+        ret = -ENETDOWN;
+    else if (!chan || (params->chan && !params->offchan &&
+                       chan != vwifi_mgmt_channel(mgmt)))
+        ret = -EINVAL;
+    else if (mgmt->pending >= VWIFI_MGMT_MAX_PENDING ||
+             (dwell && chan != dwell))
+        ret = -EBUSY;
+    else {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+        tx->cookie = cookie;
+#else
+        tx->cookie = atomic64_inc_return(&vwifi_next_cookie);
+        if (cookie)
+            *cookie = tx->cookie;
+#endif
+        tx->chan = chan;
+        tx->due = jiffies + 1;
+        list_add_tail(&tx->list, &mgmt->tx_queue);
+        mgmt->pending++;
+        timer_reduce(&mgmt->timer, tx->due);
+    }
+    spin_unlock_bh(&vif_list_lock);
+    if (ret)
+        kfree(tx);
+    return ret;
+}
+
+static int vwifi_mgmt_tx_cancel_wait(struct wiphy *wiphy,
+                                     struct wireless_dev *wdev,
+                                     u64 cookie)
+{
+    struct vwifi_mgmt *mgmt = vwifi_wdev_mgmt(wdev);
+    struct vwifi_mgmt_frame *tx;
+    int ret = -ENOENT;
+
+    spin_lock_bh(&vif_list_lock);
+    list_for_each_entry (tx, &mgmt->tx_queue, list) {
+        if (tx->cookie != cookie || !tx->wait)
+            continue;
+        vwifi_mgmt_end_wait(mgmt, tx);
+        if (tx->sent)
+            vwifi_mgmt_free_tx(mgmt, tx);
+        ret = 0;
+        break;
+    }
+    spin_unlock_bh(&vif_list_lock);
+    return ret;
+}
+
 static void vwifi_virtio_fill_vq(struct virtqueue *vq, u8 vnet_hdr_len);
 
 static int vwifi_ndo_open(struct net_device *dev)
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
 
+    vwifi_mgmt_start(&vif->mgmt);
     netif_start_queue(dev);
 
     vwifi_virtio_fill_vq(vwifi_vqs[VWIFI_VQ_RX], vif->vnet_hdr_len);
@@ -1067,6 +1472,7 @@ static int vwifi_ndo_stop(struct net_device *dev)
     struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
 
     netif_stop_queue(dev);
+    vwifi_mgmt_stop(&vif->mgmt);
     vwifi_abort_scan(vif);
     cancel_work_sync(&vif->cqm_work);
     spin_lock_bh(&vif_list_lock);
@@ -1864,12 +2270,14 @@ static int vwifi_interface_add(struct wiphy *wiphy, struct vwifi_group *group)
     INIT_WORK(&vif->ws_scan_timeout, vwifi_scan_timeout_work);
     INIT_DELAYED_WORK(&vif->roam_work, vwifi_roam_work);
     INIT_WORK(&vif->cqm_work, vwifi_cqm_work);
+    vwifi_mgmt_init(&vif->mgmt, vif, &vif->wdev);
 
     rtnl_lock();
     dev_net_set(ndev, wiphy_net(wiphy));
     err = register_netdevice(ndev);
     rtnl_unlock();
     if (err) {
+        vwifi_mgmt_deinit(&vif->mgmt);
         free_netdev(ndev);
         return err;
     }
@@ -2302,6 +2710,7 @@ static void vwifi_delete_interface(struct vwifi_vif *vif)
      */
     cancel_delayed_work_sync(&vif->roam_work);
     unregister_netdev(vif->ndev);
+    vwifi_mgmt_deinit(&vif->mgmt);
     cancel_work_sync(&vif->ws_connect);
     cancel_work_sync(&vif->ws_disconnect);
 
@@ -2479,6 +2888,11 @@ static int vwifi_leave_ibss(struct wiphy *wiphy, struct net_device *ndev)
 static struct cfg80211_ops vwifi_cfg_ops = {
     .change_virtual_intf = vwifi_change_iface,
     .scan = vwifi_scan,
+    .mgmt_tx = vwifi_mgmt_tx,
+    .mgmt_tx_cancel_wait = vwifi_mgmt_tx_cancel_wait,
+    .update_mgmt_frame_registrations = vwifi_update_mgmt_frame_registrations,
+    .remain_on_channel = vwifi_remain_on_channel,
+    .cancel_remain_on_channel = vwifi_cancel_remain_on_channel,
     .set_cqm_rssi_config = vwifi_set_cqm_rssi_config,
     .set_cqm_rssi_range_config = vwifi_set_cqm_rssi_range_config,
     .connect = vwifi_connect,
@@ -2600,6 +3014,7 @@ static int __net_init vwifi_net_init(struct net *net)
 {
     struct vwifi_group *group = vwifi_group(net);
 
+    INIT_LIST_HEAD(&group->mgmt);
     INIT_LIST_HEAD(&group->ap_list);
     INIT_LIST_HEAD(&group->ibss_list);
     INIT_LIST_HEAD(&group->signals);
@@ -2784,6 +3199,10 @@ static int vwifi_add_radio(struct net *net,
     wiphy->bands[NL80211_BAND_2GHZ] = &bands->band_2ghz;
     wiphy->bands[NL80211_BAND_5GHZ] = &bands->band_5ghz;
 
+    wiphy->mgmt_stypes = vwifi_mgmt_stypes;
+    wiphy->max_remain_on_channel_duration = 5000;
+    wiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL | WIPHY_FLAG_OFFCHAN_TX;
+    wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_MULTICAST_REGISTRATIONS);
     wiphy->max_scan_ssids = MAX_PROBED_SSIDS;
     wiphy->max_scan_ie_len = IE_MAX_LEN;
     wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
