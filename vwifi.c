@@ -1277,7 +1277,7 @@ enum vwifi_mgmt_path {
 
 struct vwifi_mgmt_verdict {
     enum vwifi_mgmt_action action;
-    unsigned int delay_ms;
+    unsigned int delay_ms, status_delay_ms;
 };
 
 static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
@@ -1375,7 +1375,7 @@ static enum hrtimer_restart vwifi_beacon(struct hrtimer *timer)
     return HRTIMER_RESTART;
 }
 
-/* A queued frame stays on the list for its optional response window. */
+/* Keep the frame until both its TX status and response wait are complete. */
 struct vwifi_mgmt_frame {
     struct list_head list;
     struct ieee80211_channel *chan;
@@ -1383,9 +1383,9 @@ struct vwifi_mgmt_frame {
     struct vwifi_radio *receiver;
     int signal;
     u64 cookie;
-    unsigned long due;
+    unsigned long due, status_due;
     unsigned int wait;
-    bool sent, report_status;
+    bool sent, report_status, acked;
     size_t len;
     u8 buf[];
 };
@@ -1430,7 +1430,7 @@ static struct ieee80211_channel *vwifi_mgmt_dwell(struct vwifi_mgmt *mgmt)
     if (mgmt->roc_chan)
         return mgmt->roc_chan;
     list_for_each_entry (tx, &mgmt->tx_queue, list) {
-        if (tx->sent)
+        if (tx->sent && tx->wait)
             return tx->chan;
     }
     return NULL;
@@ -1690,6 +1690,7 @@ static bool vwifi_mgmt_deliver(struct vwifi_vif *src,
     enum vwifi_mgmt_path path =
         tx->report_status ? VWIFI_MGMT_TX_STATUS : VWIFI_MGMT_FRAME;
     struct vwifi_mgmt_verdict verdict = {.action = VWIFI_MGMT_PASS};
+    unsigned int status_delay = 0;
     bool ack = false, protect;
 
     list_for_each_entry (dst, &group->mgmt, list) {
@@ -1711,6 +1712,8 @@ static bool vwifi_mgmt_deliver(struct vwifi_vif *src,
             last_radio = dst->vif->radio;
             verdict = vwifi_mgmt_match(src, dst->vif, chan->center_freq,
                                        tx->buf, tx->len, path);
+            /* A broadcast can match several receivers but has one cookie. */
+            status_delay = max(status_delay, verdict.status_delay_ms);
         }
         if (verdict.action == VWIFI_MGMT_DROP)
             continue;
@@ -1721,9 +1724,7 @@ static bool vwifi_mgmt_deliver(struct vwifi_vif *src,
             ack = true;
         if (verdict.action == VWIFI_MGMT_ACK_ONLY)
             continue;
-        /* Only RX is deferred. A response wait and its TX status still
-         * belong to this transmission, independent of the queued copy.
-         */
+        /* A delayed RX has its own copy, independent of TX status. */
         protect = !tx->receiver &&
                   vwifi_mgmt_protected(src, dst->vif, tx->buf, tx->len);
         if (protect)
@@ -1737,6 +1738,8 @@ static bool vwifi_mgmt_deliver(struct vwifi_vif *src,
         if (protect)
             hdr->frame_control &= ~cpu_to_le16(IEEE80211_FCTL_PROTECTED);
     }
+    if (tx->report_status)
+        tx->status_due = jiffies + msecs_to_jiffies(status_delay);
     return ack;
 }
 
@@ -1759,14 +1762,22 @@ static void vwifi_mgmt_end_wait(struct vwifi_mgmt *mgmt,
                                 struct vwifi_mgmt_frame *tx)
 {
     cfg80211_tx_mgmt_expired(mgmt->wdev, tx->cookie, tx->chan, GFP_ATOMIC);
+    tx->wait = 0;
+}
+
+static void vwifi_mgmt_report_status(struct vwifi_mgmt *mgmt,
+                                     struct vwifi_mgmt_frame *tx)
+{
+    cfg80211_mgmt_tx_status(mgmt->wdev, tx->cookie, tx->buf, tx->len, tx->acked,
+                            GFP_ATOMIC);
+    tx->report_status = false;
 }
 
 static void vwifi_mgmt_cancel_tx(struct vwifi_mgmt *mgmt,
                                  struct vwifi_mgmt_frame *tx)
 {
-    if (!tx->sent && tx->report_status)
-        cfg80211_mgmt_tx_status(mgmt->wdev, tx->cookie, tx->buf, tx->len, false,
-                                GFP_ATOMIC);
+    if (tx->report_status)
+        vwifi_mgmt_report_status(mgmt, tx);
     if (tx->wait)
         vwifi_mgmt_end_wait(mgmt, tx);
     vwifi_mgmt_free_tx(mgmt, tx);
@@ -1798,40 +1809,38 @@ static void vwifi_mgmt_timer(struct timer_list *timer)
     if (mgmt->roc_chan)
         timer_reduce(timer, mgmt->roc_due);
 
-    /* Keep response waits at the head of the queue. Frames on the same
-     * channel can share a wait. A channel change must wait for the last
-     * cookie to expire or be canceled before transmitting in order.
+    /* Only a response wait holds the channel. A TX status can arrive
+     * after the wait expires or after a later frame's status.
      */
     dwell = mgmt->roc_chan;
     list_for_each_entry_safe (tx, tmp, &mgmt->tx_queue, list) {
-        if (time_before(now, tx->due)) {
-            timer_reduce(timer, tx->due);
-            if (!tx->sent)
-                break;
-            dwell = tx->chan;
-            continue;
-        }
         if (!tx->sent) {
-            bool ack;
-
+            if (time_before(now, tx->due)) {
+                timer_reduce(timer, tx->due);
+                break;
+            }
             if (dwell && dwell != tx->chan)
                 break;
-            ack = vwifi_mgmt_deliver(mgmt->vif, tx);
-
-            if (tx->report_status)
-                cfg80211_mgmt_tx_status(mgmt->wdev, tx->cookie, tx->buf,
-                                        tx->len, ack, GFP_ATOMIC);
+            tx->acked = vwifi_mgmt_deliver(mgmt->vif, tx);
             tx->sent = true;
-            if (tx->wait) {
-                dwell = tx->chan;
-                tx->due = now + msecs_to_jiffies(tx->wait);
-                timer_reduce(timer, tx->due);
-                continue;
-            }
-        } else {
-            vwifi_mgmt_end_wait(mgmt, tx);
+            tx->due = now + msecs_to_jiffies(tx->wait);
         }
-        vwifi_mgmt_free_tx(mgmt, tx);
+        if (tx->report_status) {
+            if (time_before(jiffies, tx->status_due))
+                timer_reduce(timer, tx->status_due);
+            else
+                vwifi_mgmt_report_status(mgmt, tx);
+        }
+        if (tx->wait) {
+            if (time_before(now, tx->due)) {
+                dwell = tx->chan;
+                timer_reduce(timer, tx->due);
+            } else {
+                vwifi_mgmt_end_wait(mgmt, tx);
+            }
+        }
+        if (!tx->wait && !tx->report_status)
+            vwifi_mgmt_free_tx(mgmt, tx);
     }
     spin_unlock(&vif_list_lock);
 }
@@ -2030,7 +2039,11 @@ static int vwifi_mgmt_tx_cancel_wait(struct wiphy *wiphy,
     list_for_each_entry (tx, &mgmt->tx_queue, list) {
         if (tx->cookie != cookie || !tx->wait)
             continue;
-        vwifi_mgmt_cancel_tx(mgmt, tx);
+        /* Canceling the response wait cannot undo a transmission. */
+        if (tx->sent && tx->report_status)
+            vwifi_mgmt_end_wait(mgmt, tx);
+        else
+            vwifi_mgmt_cancel_tx(mgmt, tx);
         if (mgmt->pending)
             timer_reduce(&mgmt->timer, jiffies + 1);
         ret = 0;
@@ -2188,10 +2201,11 @@ static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
             continue;
 
         /* Only count a rule if this path can honor it. Reserve ACK
-         * actions for mgmt_tx requests that report a TX status.
+         * actions and status delays for requests with a TX status.
          */
         if (path != VWIFI_MGMT_TX_STATUS &&
-            (rule->verdict.action == VWIFI_MGMT_ACK_ONLY ||
+            (rule->verdict.status_delay_ms ||
+             rule->verdict.action == VWIFI_MGMT_ACK_ONLY ||
              rule->verdict.action == VWIFI_MGMT_DROP_ACK))
             continue;
         if (path == VWIFI_MGMT_DEL_STA &&
@@ -8175,7 +8189,7 @@ static struct virtio_driver virtio_vwifi = {
 };
 
 /* mgmt_filter SRC DST SUBTYPE COUNT [[OFFSET] HEX] [freq=MHZ] [action=ACTION]
- *             [delay=MS]
+ *             [delay=MS] [status_delay=MS]
  */
 static int vwifi_set_mgmt_filter(struct vwifi_group *group,
                                  int argc,
@@ -8196,16 +8210,21 @@ static int vwifi_set_mgmt_filter(struct vwifi_group *group,
                                   ARRAY_SIZE(vwifi_mgmt_actions), value);
             if (action < 0)
                 return -EINVAL;
-        } else if (!filter.verdict.delay_ms && !strcmp(key, "delay")) {
-            if (kstrtouint(value, 10, &filter.verdict.delay_ms) ||
-                !filter.verdict.delay_ms || filter.verdict.delay_ms > 60000)
+        } else if (!strcmp(key, "delay") || !strcmp(key, "status_delay")) {
+            unsigned int *ms = !strcmp(key, "delay")
+                                   ? &filter.verdict.delay_ms
+                                   : &filter.verdict.status_delay_ms;
+
+            if (*ms || kstrtouint(value, 10, ms) || !*ms || *ms > 60000)
                 return -EINVAL;
         } else {
             return -EINVAL;
         }
     }
     if (action < 0)
-        action = filter.verdict.delay_ms ? VWIFI_MGMT_PASS : VWIFI_MGMT_DROP;
+        action = filter.verdict.delay_ms || filter.verdict.status_delay_ms
+                     ? VWIFI_MGMT_PASS
+                     : VWIFI_MGMT_DROP;
     if (filter.verdict.delay_ms && action != VWIFI_MGMT_PASS &&
         action != VWIFI_MGMT_DROP_ACK)
         return -EINVAL;
@@ -8551,6 +8570,8 @@ static int vwifi_control_show(struct seq_file *seq, void *unused)
         seq_printf(seq, " action=%s", vwifi_mgmt_actions[rule->verdict.action]);
         if (rule->verdict.delay_ms)
             seq_printf(seq, " delay=%u", rule->verdict.delay_ms);
+        if (rule->verdict.status_delay_ms)
+            seq_printf(seq, " status_delay=%u", rule->verdict.status_delay_ms);
         seq_putc(seq, '\n');
     }
     rtnl_unlock();

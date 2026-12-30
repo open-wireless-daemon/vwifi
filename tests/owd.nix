@@ -111,6 +111,7 @@ let
         ./frequency.py
         ./inject.py
         ./delay.py
+        ./status_delay.py
         ./dpp.py
         ./scans.py
         ./measurement.py

@@ -111,6 +111,9 @@ with subtest("Scope management rules to the group's radios and validate selector
                     "d0 1 delay=-1", "d0 1 delay=0", "d0 1 delay=60001",
                     "d0 1 delay=10 delay=20", "d0 1 action=drop delay=10",
                     "d0 1 delay=10 action=ack_only",
+                    "d0 1 status_delay=", "d0 1 status_delay=-1",
+                    "d0 1 status_delay=0", "d0 1 status_delay=60001",
+                    "d0 1 status_delay=1 status_delay=2",
                     "d0 1 65535 04", "d0 -1 " + "00" * 33):
         rule = f"mgmt_filter red-sta red-ap {invalid}"
         error = machine.fail(ns_command("red", rule) + " 2>&1")
@@ -124,20 +127,21 @@ with subtest("Scope management rules to the group's radios and validate selector
 
 with subtest("Read radio and rule state from the creating namespace"):
     machine.succeed(ns_command("red", "filter red-sta red-ap 0x888e 50"),
-                    ns_command("red", "mgmt_filter red-ap red-sta d0 1 delay=80 action=drop_ack"),
+                    ns_command("red", "mgmt_filter red-ap red-sta d0 1 status_delay=120 "
+                                      "delay=80 action=drop_ack freq=2437"),
                     ns_command("red", "mgmt_filter red-sta * * 2 0505 action=pass"))
     dump = machine.succeed(f"nsenter --net=/run/netns/red cat {ctl}").splitlines()
     assert sorted(dump) == sorted([
         f"radio red-sta {group_sta}", f"radio red-ap {group_bssid}",
         "signal red-sta red-ap -42", "filter red-sta red-ap 0x888e 50",
         "mgmt_filter * * d0 -1 24 0409506f9a1a0108 action=drop",
-        "mgmt_filter red-ap red-sta d0 1 action=drop_ack delay=80",
+        "mgmt_filter red-ap red-sta d0 1 freq=2437 action=drop_ack delay=80 status_delay=120",
         "mgmt_filter red-sta * * 2 24 0505 action=pass",
     ]), dump
     for prefix in ("", "nsenter --net=/run/netns/red-ap "):
         assert not machine.succeed(f"{prefix}cat {ctl}").strip()
     machine.succeed(ns_command("red", "filter red-sta red-ap 0x888e 0"),
-                    ns_command("red", "mgmt_filter red-ap red-sta d0 0"),
+                    ns_command("red", "mgmt_filter red-ap red-sta d0 0 freq=2437"),
                     ns_command("red", "mgmt_filter red-sta * * 0 24 0505"))
     dump = machine.succeed(f"nsenter --net=/run/netns/red cat {ctl}")
     assert "0x888e" not in dump and "0505" not in dump and "delay=" not in dump

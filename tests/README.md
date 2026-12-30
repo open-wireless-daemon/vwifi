@@ -288,7 +288,7 @@ and check that every wiphy name becomes available again.
 | `del PHY` | Remove the radio and its signal and frame rules. |
 | `signal STA_PHY AP_PHY DBM` | Set the signal for scans, station statistics and RSSI threshold events. Range is −127 through −1 dBm, default −50. |
 | `filter SRC_PHY DST_PHY ETHERTYPE DELAY_MS` | Set one directional rule per radio hop. Use `0x888e` for EAPOL or `0` for all frames. Exact matches take precedence. Use `-1` to drop, `1`–`60000` to delay, or `0` to clear. |
-| `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX] [freq=MHZ] [action=ACTION] [delay=MS]` | Match management frames, including local connection exchanges. The default action is `drop` unless a delay is given. |
+| `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX] [freq=MHZ] [action=ACTION] [delay=MS] [status_delay=MS]` | Match management frames, including local connection exchanges. The default action is `drop` unless either delay is given. |
 | `inject DST_PHY FREQ HEX [signal=DBM]` | Deliver one received 802.11 management or data frame to a radio listening on the given frequency in MHz. |
 | `roam STA_PHY TARGET_BSSID [DELAY_MS]` | Move a connected station to another active AP with the same SSID and privacy setting. Requires firmware roaming on the station radio. |
 | `disconnect STA_PHY REASON` | Simulate an AP disconnect with the given IEEE 802.11 reason code. |
@@ -490,11 +490,24 @@ ACK. A reverse-direction all-frame drop also suppresses the ACK.
 
 Use `delay=1` through `delay=60000` to delay reception in milliseconds.
 This implies `action=pass` and can also be combined with `action=drop_ack`.
-Count each delivery when it enters the queue. The transmitter gets its
-usual single status immediately. Frames delayed by the same rule arrive
+Count each delivery when it enters the queue. By default the transmitter
+gets its status immediately. Frames delayed by the same rule arrive
 in order, provided the receiver is still listening on the channel. See
 the [delay tests](delay.py) for examples, including an undelayed frame
 overtaking two delayed ones.
+
+Use `status_delay=1` through `status_delay=60000` to postpone the sender's
+TX status in milliseconds. The frame is delivered as usual unless the
+rule also requests a receive delay or a drop. Both delays start at
+transmission. The report keeps the original cookie and ACK result.
+When several receivers match a broadcast, the longest status delay
+applies to its single no-ACK report. Frames without a TX status skip
+these rules without consuming a match.
+
+The response wait can expire or be canceled while the report is still
+pending. The sender can then transmit on another channel. Stopping
+the sender completes outstanding reports immediately. See the
+[TX status test](status_delay.py).
 
 An all-frame drop set with `filter` takes precedence. The local connection
 and roaming paths check Authentication (`b0` in each direction), Association
@@ -525,8 +538,8 @@ Read the same file from the creating namespace to see one line per radio,
 signal override and rule, including radios moved to another namespace.
 Each `radio PHY MAC` line uses the permanent MAC. Other lines follow the
 write syntax, with EtherTypes in hex, explicit offsets for byte patterns,
-an explicit management action and `delay=MS` when set. Line order is
-unspecified.
+an explicit management action and any `freq`, `delay` and `status_delay`
+options. Line order is unspecified.
 
 For example, observe one Neighbor Report Response from an AP to a station.
 
