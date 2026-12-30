@@ -3114,7 +3114,7 @@ static int vwifi_psk_m2(struct vwifi_vif *sta, u8 *data)
     return len + 2 + fte->datalen;
 }
 
-static void vwifi_psk_reply(struct vwifi_vif *sta,
+static bool vwifi_psk_reply(struct vwifi_vif *sta,
                             u8 version,
                             u16 info,
                             bool m2)
@@ -3123,11 +3123,12 @@ static void vwifi_psk_reply(struct vwifi_vif *sta,
     struct vwifi_eapol_key *key;
     struct ethhdr *eth;
     struct sk_buff *skb;
+    bool sent = false;
 
     skb = alloc_skb(ETH_HLEN + sizeof(*key) + (m2 ? VWIFI_M2_MAX_LEN : 0),
                     GFP_ATOMIC);
     if (!skb)
-        return;
+        return false;
     skb->dev = sta->ndev;
     skb->protocol = htons(ETH_P_PAE);
     skb_reset_mac_header(skb);
@@ -3152,9 +3153,10 @@ static void vwifi_psk_reply(struct vwifi_vif *sta,
     }
     key->length = htons(skb->len - ETH_HLEN - 4);
     if (!vwifi_psk_mic(psk, key))
-        vwifi_send(sta, sta->ap, skb);
+        sent = vwifi_send(sta, sta->ap, skb);
 out:
     consume_skb(skb);
+    return sent;
 }
 
 static bool vwifi_psk_check_rsn(struct vwifi_vif *sta,
@@ -3280,9 +3282,10 @@ static void vwifi_psk_rx(struct vwifi_vif *sta, struct sk_buff *skb)
         }
     }
     psk->replay = replay;
-    vwifi_psk_reply(sta, key->version,
-                    ver | VWIFI_KEY_SECURE | (info & VWIFI_KEY_PAIRWISE),
-                    false);
+    if (!vwifi_psk_reply(sta, key->version,
+                         ver | VWIFI_KEY_SECURE | (info & VWIFI_KEY_PAIRWISE),
+                         false))
+        goto out;
     /* Reauthentication may leave the AP's controlled port open. */
     if (pairwise && psk->eap)
         vwifi_1x_authorized(sta);
