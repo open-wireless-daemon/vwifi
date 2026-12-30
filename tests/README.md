@@ -62,7 +62,9 @@ the station radio. Hostapd uses OWD's test certificates and user file.
 An incorrect EAP-TTLS password must leave the port closed. Hostapd's
 reauthentication timer repeats EAP-TTLS and the four-way handshake on
 an established link. A second network uses EAP-TLS to connect, reconnect
-and roam. The test checks every four-way handshake against hostapd's log,
+and roam. On 802.1X firmware roams, the tests delay the new AP's first
+EAP frames by 200 ms so OWD does not process them with the old connection's
+state. The test checks every four-way handshake against hostapd's log,
 port authorization at the station and working traffic. It also checks
 that the link stays up if hostapd renews EAP alone.
 

@@ -94,7 +94,7 @@ EAP-TLS-ClientKey=/etc/eap/certs/cert-client-key-pkcs8.pem""")
             machine.succeed(eap_connect)
             eap_handshake(0, 2, ttls_ports + 2)
             control("filter vw_phy2 vw_phy1 0 0")
-            control(f"roam vw_phy1 {ap2}")
+            control(f"roam vw_phy1 {ap2} 200")
             eap_handshake(2, 1, ttls_ports + 3)
             machine.fail(f"hostapd_cli -i vw0 sta {sta_mac} | grep AUTHORIZED")
 
