@@ -283,7 +283,7 @@ struct vwifi_vif {
             /* Local association and pending firmware roam notification. */
             u8 *assoc_ie;
             size_t assoc_ie_len;
-            bool control_port;
+            bool control_port, mfp;
             bool sta_authorized, ap_authorized;
             struct vwifi_psk *psk;
             struct vwifi_ft *ft;
@@ -1461,6 +1461,27 @@ static void vwifi_mgmt_rx(struct vwifi_vif *src,
     cfg80211_rx_mgmt(dst->wdev, chan->center_freq, dbm, buf, len, 0);
 }
 
+/* Keys are not simulated, but the receiver of a robust management frame
+ * on a link with management frame protection still has to see that the
+ * peer protected it. A real receiver keeps the Protected bit after
+ * decryption.
+ */
+static bool vwifi_mgmt_protected(struct vwifi_vif *src,
+                                 struct vwifi_vif *dst,
+                                 const u8 *buf,
+                                 size_t len)
+{
+    const struct ieee80211_mgmt *hdr = (const void *) buf;
+    struct vwifi_vif *sta, *ap;
+
+    if (len <= DOT11_MGMT_HDR_LEN || is_multicast_ether_addr(hdr->da) ||
+        !_ieee80211_is_robust_mgmt_frame((struct ieee80211_hdr *) buf))
+        return false;
+    sta = vwifi_is_client(src) ? src : dst;
+    ap = sta == src ? dst : src;
+    return vwifi_is_client(sta) && sta->mfp && sta->ap == ap;
+}
+
 static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
                                struct vwifi_mgmt_frame *tx)
 {
@@ -1471,7 +1492,7 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
     enum vwifi_mgmt_path path =
         tx->report_status ? VWIFI_MGMT_TX_STATUS : VWIFI_MGMT_FRAME;
     struct vwifi_mgmt_verdict verdict = {.action = VWIFI_MGMT_PASS};
-    bool ack = false;
+    bool ack = false, protect;
 
     list_for_each_entry (dst, &src->vif->group->mgmt, list) {
         struct ieee80211_channel *chan;
@@ -1502,11 +1523,18 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
         /* Only RX is deferred. A response wait and its TX status still
          * belong to this transmission, independent of the queued copy.
          */
+        protect =
+            vwifi_mgmt_protected(src->vif, dst->vif, tx->buf, tx->len);
+        if (protect)
+            hdr->frame_control |= cpu_to_le16(IEEE80211_FCTL_PROTECTED);
         if (verdict.delay_ms)
             vwifi_delay_mgmt(src->vif, dst->vif, chan->center_freq, tx->buf,
                              tx->len, verdict.delay_ms);
         else
             vwifi_mgmt_rx(src->vif, dst, chan, tx->buf, tx->len);
+        /* The sender's TX status reports the frame as it submitted it. */
+        if (protect)
+            hdr->frame_control &= ~cpu_to_le16(IEEE80211_FCTL_PROTECTED);
     }
     return ack;
 }
@@ -4329,6 +4357,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     sta->assoc_ie_len = sme->ie_len;
     ie = NULL;
     sta->control_port = sme->crypto.control_port;
+    sta->mfp = sme->mfp == NL80211_MFP_REQUIRED;
     sta->ssid_len = sme->ssid_len;
     memcpy(sta->ssid, sme->ssid, sme->ssid_len);
     if (ap_mlme) {
