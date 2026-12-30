@@ -41,11 +41,16 @@ EOF""", "systemctl start owd")
             wait(f"iwctl station vw1 get-networks | grep {ssid}")
             return f"timeout 20 iwctl station vw1 connect {ssid}"
 
+        port_events = "journalctl -u eap-events | grep -c 'vw1 .*port_authorized'"
+
         def eap_handshake(index: int, count: int, ports: int) -> None:
             # OWD can report success on SET_PMK before hostapd accepts M4.
+            # The TTLS timer keeps running while we poll a busy guest.
+            op = "-ge" if index == 3 else "-eq"
             for event in ("CTRL-EVENT-EAP-SUCCESS", "EAPOL-4WAY-HS-COMPLETED"):
-                wait(f"journalctl -u eap{index} | grep -c '{event} {sta_mac}' | grep -x {count}")
-            wait(f"journalctl -u eap-events | grep -c 'vw1 .*port_authorized' | grep -x {ports}")
+                events = f"journalctl -u eap{index} | grep -c '{event} {sta_mac}'"
+                wait(f"test $({events}) {op} {count}")
+            wait(f"test $({port_events}) {op} {ports}")
             address, freq = {0: (ap0, 2412), 2: (ap2, 2437), 3: (ttls_ap, 2462)}[index]
             connected(index, address, freq)
 
@@ -74,6 +79,7 @@ EAP-TTLS-Phase2-Password="""
             # Both EAP exchanges belong to one association.
             machine.succeed(f"journalctl -u eap-events | grep -c 'connected to {ttls_ap}' | grep -x 2")
             machine.succeed("iwctl station vw1 disconnect", "systemctl stop owd")
+            ttls_ports = int(machine.succeed(port_events))
 
         with subtest("Reconnect with EAP-TLS and authenticate again on a firmware roam"):
             eap_connect = eap_start("TLSOffload", """EAP-Method=TLS
@@ -82,14 +88,14 @@ EAP-TLS-CACert=/etc/eap/certs/cert-ca.pem
 EAP-TLS-ClientCert=/etc/eap/certs/cert-client.pem
 EAP-TLS-ClientKey=/etc/eap/certs/cert-client-key-pkcs8.pem""")
             machine.succeed(eap_connect, "ip addr replace 192.0.2.10/24 dev vw1")
-            eap_handshake(0, 1, 3)
+            eap_handshake(0, 1, ttls_ports + 1)
             machine.succeed("iwctl station vw1 disconnect")
             wait(f"hostapd_cli -i vw0 sta {sta_mac} | grep -x FAIL")
             machine.succeed(eap_connect)
-            eap_handshake(0, 2, 4)
+            eap_handshake(0, 2, ttls_ports + 2)
             control("filter vw_phy2 vw_phy1 0 0")
             control(f"roam vw_phy1 {ap2}")
-            eap_handshake(2, 1, 5)
+            eap_handshake(2, 1, ttls_ports + 3)
             machine.fail(f"hostapd_cli -i vw0 sta {sta_mac} | grep AUTHORIZED")
 
         with subtest("Keep the link if hostapd renews EAP alone"):
@@ -98,7 +104,7 @@ EAP-TLS-ClientKey=/etc/eap/certs/cert-client-key-pkcs8.pem""")
             # Keep traffic flowing past the five-second handshake timeout.
             machine.succeed("ping -I vw1 -c 7 -W 2 192.0.2.3",
                             f"journalctl -u eap2 | grep -c 'EAPOL-4WAY-HS-COMPLETED {sta_mac}' | grep -x 1",
-                            "journalctl -u eap-events | grep -c 'vw1 .*port_authorized' | grep -x 5")
+                            f"{port_events} | grep -x {ttls_ports + 3}")
             connected(2, ap2, 2437)
             machine.succeed("iwctl station vw1 disconnect")
 
