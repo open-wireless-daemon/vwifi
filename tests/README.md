@@ -288,7 +288,7 @@ and check that every wiphy name becomes available again.
 | `del PHY` | Remove the radio and its signal and frame rules. |
 | `signal STA_PHY AP_PHY DBM` | Set the signal for scans, station statistics and RSSI threshold events. Range is −127 through −1 dBm, default −50. |
 | `filter SRC_PHY DST_PHY ETHERTYPE DELAY_MS` | Set one directional rule per radio hop. Use `0x888e` for EAPOL or `0` for all frames. Exact matches take precedence. Use `-1` to drop, `1`–`60000` to delay, or `0` to clear. |
-| `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX] [action=ACTION] [delay=MS]` | Match management frames, including local connection exchanges. The default action is `drop` unless a delay is given. |
+| `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX] [freq=MHZ] [action=ACTION] [delay=MS]` | Match management frames, including local connection exchanges. The default action is `drop` unless a delay is given. |
 | `inject DST_PHY FREQ HEX [signal=DBM]` | Deliver one received 802.11 management or data frame to a radio listening on the given frequency in MHz. |
 | `roam STA_PHY TARGET_BSSID [DELAY_MS]` | Move a connected station to another active AP with the same SSID and privacy setting. Requires firmware roaming on the station radio. |
 | `disconnect STA_PHY REASON` | Simulate an AP disconnect with the given IEEE 802.11 reason code. |
@@ -470,9 +470,15 @@ and defaults to 24, the first byte after the management header.
 
 Use `-1` to keep matching indefinitely, a positive count to act on that many
 matching deliveries, or `0` to remove the rule. The newest active matching
-rule wins. The source, destination, subtype, offset and bytes identify a
-rule. Writing it again replaces its action and count. Use `action=pass`
-to count deliveries while letting the frame through.
+rule wins. The source, destination, subtype, offset, bytes and frequency
+identify a rule. Writing it again replaces its action and count. Use
+`action=pass` to count deliveries while letting the frame through.
+
+Use `freq=2417` to match only transmissions on channel 2, including
+injected frames. Simulated connection exchanges use the target AP's
+frequency. Omit `freq` to match every channel. Rules for different
+frequencies have independent counts. Include the same `freq` when
+removing a rule. See the [frequency test](frequency.py).
 
 For management transmissions with a TX status, `action=ack_only` prevents
 reception but allows the normal unicast ACK. `action=drop_ack` delivers

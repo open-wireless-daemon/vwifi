@@ -1282,6 +1282,7 @@ struct vwifi_mgmt_verdict {
 
 static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
                                                   struct vwifi_vif *dst,
+                                                  u32 freq,
                                                   const u8 *buf,
                                                   size_t len,
                                                   enum vwifi_mgmt_path path);
@@ -1322,7 +1323,8 @@ static void vwifi_report_obss(struct vwifi_vif *ap)
             !(peer->wdev.wiphy->flags & WIPHY_FLAG_REPORTS_OBSS) ||
             peer->chandef.chan->center_freq != freq)
             continue;
-        verdict = vwifi_mgmt_match(ap, peer, frame, len, VWIFI_MGMT_FRAME);
+        verdict =
+            vwifi_mgmt_match(ap, peer, freq, frame, len, VWIFI_MGMT_FRAME);
         if (vwifi_mgmt_blocked(verdict))
             continue;
         if (verdict.delay_ms) {
@@ -1707,7 +1709,8 @@ static bool vwifi_mgmt_deliver(struct vwifi_vif *src,
          */
         if (dst->vif->radio != last_radio) {
             last_radio = dst->vif->radio;
-            verdict = vwifi_mgmt_match(src, dst->vif, tx->buf, tx->len, path);
+            verdict = vwifi_mgmt_match(src, dst->vif, chan->center_freq,
+                                       tx->buf, tx->len, path);
         }
         if (verdict.action == VWIFI_MGMT_DROP)
             continue;
@@ -2151,7 +2154,7 @@ struct vwifi_mgmt_filter {
     struct vwifi_radio *src, *dst;
     int count;
     struct vwifi_mgmt_verdict verdict;
-    u16 offset;
+    u16 freq, offset;
     u8 subtype;
     u8 len;
     u8 match[32];
@@ -2162,6 +2165,7 @@ struct vwifi_mgmt_filter {
  */
 static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
                                                   struct vwifi_vif *dst,
+                                                  u32 freq,
                                                   const u8 *buf,
                                                   size_t len,
                                                   enum vwifi_mgmt_path path)
@@ -2174,6 +2178,8 @@ static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
     list_for_each_entry (rule, &dst->group->mgmt_filters, list) {
         if (!rule->count || (rule->src && (!src || rule->src != src->radio)) ||
             (rule->dst && rule->dst != dst->radio))
+            continue;
+        if (rule->freq && rule->freq != freq)
             continue;
         if (rule->subtype != U8_MAX && (!len || rule->subtype != buf[0]))
             continue;
@@ -2223,8 +2229,10 @@ static bool vwifi_sme_blocked(struct vwifi_vif *src,
                               u8 subtype,
                               unsigned int *delay_ms)
 {
+    struct vwifi_vif *ap = src->ap_enabled ? src : dst;
+    u32 freq = ap->chandef.chan->center_freq;
     struct vwifi_mgmt_verdict verdict =
-        vwifi_mgmt_match(src, dst, &subtype, sizeof(subtype),
+        vwifi_mgmt_match(src, dst, freq, &subtype, sizeof(subtype),
                          delay_ms ? VWIFI_MGMT_FRAME : VWIFI_MGMT_IMMEDIATE);
 
     if (delay_ms)
@@ -5612,8 +5620,8 @@ static bool vwifi_delay_kick(struct vwifi_vif *ap,
     struct vwifi_frame *frame;
     u8 subtype = params->subtype << 4;
 
-    verdict = vwifi_mgmt_match(ap, sta, &subtype, sizeof(subtype),
-                               VWIFI_MGMT_DEL_STA);
+    verdict = vwifi_mgmt_match(ap, sta, ap->chandef.chan->center_freq, &subtype,
+                               sizeof(subtype), VWIFI_MGMT_DEL_STA);
     if (!verdict.delay_ms)
         return false;
     frame = vwifi_queue_frame(ap, sta, verdict.delay_ms, 0);
@@ -8166,7 +8174,8 @@ static struct virtio_driver virtio_vwifi = {
     .remove = vwifi_virtio_remove,
 };
 
-/* mgmt_filter SRC DST SUBTYPE COUNT [[OFFSET] HEX] [action=ACTION] [delay=MS]
+/* mgmt_filter SRC DST SUBTYPE COUNT [[OFFSET] HEX] [freq=MHZ] [action=ACTION]
+ *             [delay=MS]
  */
 static int vwifi_set_mgmt_filter(struct vwifi_group *group,
                                  int argc,
@@ -8179,7 +8188,10 @@ static int vwifi_set_mgmt_filter(struct vwifi_group *group,
         char *value = argv[--argc];
         const char *key = strsep(&value, "=");
 
-        if (action < 0 && !strcmp(key, "action")) {
+        if (!filter.freq && !strcmp(key, "freq")) {
+            if (kstrtou16(value, 10, &filter.freq) || !filter.freq)
+                return -EINVAL;
+        } else if (action < 0 && !strcmp(key, "action")) {
             action = match_string(vwifi_mgmt_actions,
                                   ARRAY_SIZE(vwifi_mgmt_actions), value);
             if (action < 0)
@@ -8241,8 +8253,8 @@ static int vwifi_set_mgmt_filter(struct vwifi_group *group,
     spin_lock_bh(&vif_list_lock);
     list_for_each_entry (rule, &group->mgmt_filters, list) {
         if (rule->src != filter.src || rule->dst != filter.dst ||
-            rule->subtype != filter.subtype || rule->offset != filter.offset ||
-            rule->len != filter.len ||
+            rule->subtype != filter.subtype || rule->freq != filter.freq ||
+            rule->offset != filter.offset || rule->len != filter.len ||
             memcmp(rule->match, filter.match, filter.len))
             continue;
         list_del(&rule->list);
@@ -8534,6 +8546,8 @@ static int vwifi_control_show(struct seq_file *seq, void *unused)
         seq_printf(seq, " %d", READ_ONCE(rule->count));
         if (rule->len)
             seq_printf(seq, " %u %*phN", rule->offset, rule->len, rule->match);
+        if (rule->freq)
+            seq_printf(seq, " freq=%u", rule->freq);
         seq_printf(seq, " action=%s", vwifi_mgmt_actions[rule->verdict.action]);
         if (rule->verdict.delay_ms)
             seq_printf(seq, " delay=%u", rule->verdict.delay_ms);

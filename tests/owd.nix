@@ -108,6 +108,7 @@ let
         ./obss.py
         ./p2p.py
         ./mgmt.py
+        ./frequency.py
         ./inject.py
         ./delay.py
         ./dpp.py
