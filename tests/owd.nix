@@ -100,6 +100,7 @@ let
         ./ft.py
         ./owe.py
         ./sae.py
+        ./sae_offload.py
         ./reassoc.py
         ./interfaces.py
         ./obss.py

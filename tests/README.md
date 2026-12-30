@@ -150,7 +150,15 @@ an anti-clogging token. The station joins after both peers report success.
 OWD reconnects using its cached PMKSA, then retries SAE after hostapd
 flushes the AP cache and vwifi reports an invalid PMKID. Each AP keeps
 one identifier per peer for up to 16 peers, discarding the oldest entry
-when full. Hostapd manages expiry. The driver stores no PMK.
+when full. Hostapd manages expiry. With external authentication the driver
+stores no PMK.
+
+The [SAE offload test](sae_offload.py) starts the firmware helper and
+connects with hunting and pecking after checking a group rejection and
+a wrong password. The station reuses its PMKSA, repeats SAE after the
+AP flushes its cache and roams to a hash-to-element AP that requests
+an anti-clogging token. The test checks that OWD never starts external
+authentication or EAPOL and that the driver reports each port authorization.
 
 The [reassociation tests](reassoc.py) use a BSS Transition Management
 Request to move OWD between two OWE or SAE APs on different channels.
@@ -298,6 +306,12 @@ or repeated options cause the command to fail.
   default AP SME. The radio consumes EAPOL-Key frames and starts the
   four-way handshake when OWD supplies the PMK. With `fw_roam` it reports
   the new BSS to OWD and waits for EAP to supply a fresh PMK there.
+- `features=sae_offload` uses the [SAE helper](../README.md#sae-helper)
+  with group 19, CCMP, required management frame protection and the
+  default AP SME. Both hunting and pecking and hash-to-element support
+  anti-clogging tokens. The station caches one PMKSA for up to 12 hours.
+  With `fw_roam` it repeats SAE on the new AP. Use a zero roam delay.
+  The driver does not implement FT-SAE or negotiate another group.
 - `features=ap_mlme` lets hostapd handle AP management frames. This
   mode accepts stations using PSK offload via FullMAC CONNECT.
   Hostapd can subscribe to neighboring beacons on its channel.
@@ -333,7 +347,7 @@ echo 'disconnect vw_phy1 3' > "$ctl"
 The delay controls when hostapd learns about the new station and starts
 its handshake. Omit the delay or use `0` for immediate notification, or
 use `-1` to suppress it entirely. Normally the roam event goes to the
-station immediately. With PSK offload the driver waits for hostapd to
+station immediately. With PSK or SAE offload the driver waits for hostapd to
 authorize the station before reporting a successful connection or roam.
 
 An all-frame drop (`filter SRC_PHY DST_PHY 0 -1`) also affects discovery and
@@ -384,7 +398,8 @@ port authorization checks. It drops fragments and A-MSDUs.
 
 An associated station accepts plaintext EAPOL before and after pairwise
 key installation, even while the controlled port is closed. OWD receives
-it through a packet socket unless PSK offload consumes it in the driver.
+it through a packet socket unless handshake offload consumes it in the
+driver. With 802.1X offload only EAPOL-Key frames are consumed.
 The test checks the received Ethernet bytes after the handshake. Other
 plaintext data requires authorization at both ends. Installing a key
 does not add an encryption check to the simulated link.
