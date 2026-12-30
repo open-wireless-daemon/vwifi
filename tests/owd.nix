@@ -109,6 +109,7 @@ let
         ./p2p.py
         ./mgmt.py
         ./frequency.py
+        ./home_rx.py
         ./inject.py
         ./delay.py
         ./status_delay.py

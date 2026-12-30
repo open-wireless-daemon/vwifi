@@ -129,6 +129,11 @@ frames stay within the creating namespace's group. The test counts TX
 status events by cookie, checks reception during a broadcast frame's
 response window and distinguishes a lost frame from a lost ACK.
 
+The [home channel test](home_rx.py) compares two associated stations
+during a response wait and an explicit remain-on-channel. Both ACK
+frames on the temporary channel. Only the station with `home_rx` also
+receives Action frames on the AP's channel.
+
 The [neighboring AP test](obss.py) starts hostapd with userspace AP
 management. A legacy AP on the same channel must trigger HT protection.
 
@@ -327,6 +332,11 @@ or repeated options cause the command to fail.
 - `features=pkt_loss` reports a run of at least 50 lost unicast data
   frames from the station to its AP. The one-second interval starts
   with the first loss. See [packet loss](#packet-loss).
+- `features=home_rx` lets an associated station receive management
+  frames on its AP's channel while it remains on another channel or
+  waits there for a management TX response. By default the station
+  listens only on the temporary channel. The option leaves TX channel
+  selection unchanged.
 - `iftype_disable` accepts `station`, `ap`, `adhoc`, `p2p_device`, `p2p_client`, `p2p_go`
   and `mesh_point`. Disabling an unsupported mode has no effect. The
   initial interface uses the first remaining mode in the order station,

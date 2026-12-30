@@ -274,7 +274,7 @@ struct vwifi_radio {
     struct vwifi_group *group;
     struct wiphy *wiphy;
     struct vwifi_vif *primary;
-    bool ready, unprot_mlme, pkt_loss;
+    bool ready, unprot_mlme, pkt_loss, home_rx;
     s32 tx_power;
     struct work_struct sae_work;
 };
@@ -1546,6 +1546,7 @@ static struct ieee80211_channel *vwifi_mgmt_receiver(
     u32 freq,
     bool scan)
 {
+    struct vwifi_vif *vif = dst->vif;
     struct ieee80211_channel *chan;
 
     if (!dst->running)
@@ -1556,7 +1557,16 @@ static struct ieee80211_channel *vwifi_mgmt_receiver(
         !ether_addr_equal(hdr->da, wdev_address(dst->wdev)))
         return NULL;
     chan = vwifi_mgmt_channel(dst);
-    return chan && chan->center_freq == freq ? chan : NULL;
+    if (chan && chan->center_freq == freq)
+        return chan;
+
+    /* Some radios keep listening on the associated channel during a
+     * remain-on-channel request or a management TX response wait.
+     */
+    if (vif->radio->home_rx && vif->ap &&
+        vif->ap->chandef.chan->center_freq == freq && vwifi_mgmt_dwell(dst))
+        return ieee80211_get_channel(dst->wdev->wiphy, freq);
+    return NULL;
 }
 
 static void vwifi_disconnect_sta(struct vwifi_vif *sta, u16 reason, bool local);
@@ -7009,6 +7019,8 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
             bands->radio.unprot_mlme = true;
         else if (!strcmp(name, "pkt_loss"))
             bands->radio.pkt_loss = true;
+        else if (!strcmp(name, "home_rx"))
+            bands->radio.home_rx = true;
         else if (!strcmp(name, "sae_offload"))
             wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
         else if (!strcmp(name, "psk_offload"))
