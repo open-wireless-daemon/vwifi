@@ -57,6 +57,15 @@ the PMK supplied by OWD. It checks pairwise and group rekeys, a firmware
 roam to another hostapd AP, port authorization events and traffic. Dropping
 the station's EAPOL replies must cause a connection timeout on both APs.
 
+The [802.1X offload test](eap.py) lets OWD run EAP and supply the PMK to
+the station radio. Hostapd uses OWD's test certificates and user file.
+An incorrect EAP-TTLS password must leave the port closed. Hostapd's
+reauthentication timer repeats EAP-TTLS and the four-way handshake on
+an established link. A second network uses EAP-TLS to connect, reconnect
+and roam. The test checks every four-way handshake against hostapd's log,
+port authorization at the station and working traffic. It also checks
+that the link stays up if hostapd renews EAP alone.
+
 The [FT-PSK test](ft.py) enables `features=fw_roam,psk_offload` on
 the station and `features=ap_mlme` on both roaming APs. Hostapd handles
 authentication and association and supplies the FT elements in each
@@ -284,6 +293,11 @@ or repeated options cause the command to fail.
   driver verifies the AP's EAPOL-Key messages, unwraps the group key and
   installs simulated pairwise and group keys. Data frames remain plaintext.
   Combine with `fw_roam` to repeat the handshake on a second AP.
+- `features=1x_offload` lets OWD run EAP on a WPA2-Enterprise link.
+  Use WPA-EAP with CCMP, management frame protection disabled and the
+  default AP SME. The radio consumes EAPOL-Key frames and starts the
+  four-way handshake when OWD supplies the PMK. With `fw_roam` it reports
+  the new BSS to OWD and waits for EAP to supply a fresh PMK there.
 - `features=ap_mlme` lets hostapd handle AP management frames. This
   mode accepts stations using PSK offload via FullMAC CONNECT.
   Hostapd can subscribe to neighboring beacons on its channel.

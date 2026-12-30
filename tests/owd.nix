@@ -35,7 +35,11 @@ let
       boot.kernelPackages = pkgs.linuxPackagesFor kernel;
       environment.etc."vwifi.ko".source = "${module}/vwifi.ko";
       environment.etc."p2p.conf".source = owdSrc + "/autotests/testP2P/rad1-p2p.conf";
-      boot.kernelModules = [ "af_alg" "algif_hash" "algif_skcipher" "algif_aead" ];
+      environment.etc."eap/certs".source = owdSrc + "/autotests/misc/certs";
+      environment.etc."eap/users".source = owdSrc + "/autotests/misc/secrets/eap-user.text";
+      boot.kernelModules = [
+        "af_alg" "algif_hash" "algif_skcipher" "algif_aead" "pkcs8_key_parser"
+      ];
       hardware.firmware = [ pkgs.wireless-regdb ];
       # Keep the serial console from blocking journal writers during the loop.
       services.journald.settings.Journal = lib.mkIf reconnect {
@@ -78,6 +82,7 @@ let
         ./namespaces.py
         ./adhoc.py
         ./psk.py
+        ./eap.py
         ./ft.py
         ./owe.py
         ./sae.py
