@@ -324,6 +324,9 @@ or repeated options cause the command to fail.
 - `features=unprot_mlme` reports unprotected Deauthentication and
   Disassociation frames dropped under management frame protection (MFP)
   to userspace. See [frame injection](#frame-injection).
+- `features=pkt_loss` reports a run of at least 50 lost unicast data
+  frames from the station to its AP. The one-second interval starts
+  with the first loss. See [packet loss](#packet-loss).
 - `iftype_disable` accepts `station`, `ap`, `adhoc`, `p2p_device`, `p2p_client`, `p2p_go`
   and `mesh_point`. Disabling an unsupported mode has no effect. The
   initial interface uses the first remaining mode in the order station,
@@ -437,6 +440,24 @@ the firmware filters out. In rtl8723bs, `portctrl()` allows EAPOL even
 while the port is closed. In mac80211, `ieee80211_frame_allowed()` accepts
 plaintext EAPOL addressed to the station or the PAE group even after key
 installation.
+
+### Packet loss
+
+With `pkt_loss` enabled, a station counts unicast data frames dropped by
+a `filter` rule or lost because the AP is unreachable. After 50 losses
+and at least one second since the first loss, vwifi sends one CQM event
+with the AP's address and the number of packets lost. If the burst ends
+before the second expires, the station still reports it at the deadline.
+A delivered unicast frame, including a delayed one, resets the count
+and cancels any pending report. Leaving the AP also clears the count.
+The [packet loss test](pkt_loss.py) checks the events with `iw event`.
+
+Across the five pinned kernels, the only call to
+`cfg80211_cqm_pktloss_notify()` under `drivers/` is in
+`drivers/net/wireless/ath/wil6210/wmi.c`. With the AP SME disabled,
+wil6210 reports link loss on an AP or P2P group owner with a count of
+zero. No in-tree FullMAC station driver calls it, so `pkt_loss` is off
+by default.
 
 ### Management frame rules
 

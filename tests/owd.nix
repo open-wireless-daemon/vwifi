@@ -95,6 +95,7 @@ let
         ./owd.py
         ./namespaces.py
         ./adhoc.py
+        ./pkt_loss.py
         ./psk.py
         ./eap.py
         ./ft.py

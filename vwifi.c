@@ -274,7 +274,7 @@ struct vwifi_radio {
     struct vwifi_group *group;
     struct wiphy *wiphy;
     struct vwifi_vif *primary;
-    bool ready, unprot_mlme;
+    bool ready, unprot_mlme, pkt_loss;
     s32 tx_power;
     struct work_struct sae_work;
 };
@@ -322,6 +322,10 @@ struct vwifi_vif {
             s32 cqm_low, cqm_high, cqm_last;
             u32 cqm_hyst;
             bool cqm_range;
+            struct delayed_work loss_work;
+            unsigned long loss_due;
+            u32 lost_packets;
+            bool loss_reported;
 
             struct timer_list scan_timeout;
             struct work_struct ws_connect, ws_disconnect;
@@ -776,6 +780,45 @@ static void vwifi_check_cqm(struct vwifi_vif *sta)
 {
     if (sta->ap && sta->cqm_low)
         schedule_work(&sta->cqm_work);
+}
+
+#define VWIFI_LOSS_THRESHOLD 50
+
+/* Hold vif_list_lock. A burst can reach the threshold before the second
+ * expires and the station may send nothing more until the event.
+ */
+static void vwifi_check_loss(struct vwifi_vif *sta)
+{
+    unsigned long now = jiffies;
+
+    if (sta->lost_packets < VWIFI_LOSS_THRESHOLD || sta->loss_reported)
+        return;
+    if (time_before(now, sta->loss_due)) {
+        schedule_delayed_work(&sta->loss_work, sta->loss_due - now);
+        return;
+    }
+    sta->loss_reported = true;
+    cfg80211_cqm_pktloss_notify(sta->ndev, sta->bssid, sta->lost_packets,
+                                GFP_ATOMIC);
+}
+
+static void vwifi_loss_work(struct work_struct *work)
+{
+    struct vwifi_vif *sta =
+        container_of(to_delayed_work(work), struct vwifi_vif, loss_work);
+
+    spin_lock_bh(&vif_list_lock);
+    vwifi_check_loss(sta);
+    spin_unlock_bh(&vif_list_lock);
+}
+
+static void vwifi_reset_loss(struct vwifi_vif *sta)
+{
+    if (!sta->lost_packets)
+        return;
+    sta->lost_packets = 0;
+    sta->loss_reported = false;
+    cancel_delayed_work(&sta->loss_work);
 }
 
 static int vwifi_config_cqm(struct net_device *dev,
@@ -2259,8 +2302,10 @@ static int vwifi_ndo_stop(struct net_device *dev)
     vwifi_mgmt_stop(&vif->mgmt);
     vwifi_abort_scan(vif);
     cancel_work_sync(&vif->cqm_work);
+    cancel_delayed_work_sync(&vif->loss_work);
     cancel_delayed_work_sync(&vif->pending_work);
     spin_lock_bh(&vif_list_lock);
+    vwifi_reset_loss(vif);
     if (vif->pending_ap)
         vwifi_fail_connect(vif, WLAN_STATUS_UNSPECIFIED_FAILURE);
     if (vif->psk && vif->ap)
@@ -2317,6 +2362,9 @@ static void vwifi_rx(struct vwifi_vif *src,
     dst->stats.rx_packets++;
     dst->stats.rx_bytes += skb->len;
     dst->active_time = jiffies;
+
+    if (src->ap == dst && !is_multicast_ether_addr(eth->h_dest))
+        vwifi_reset_loss(src);
 
     if (dst->psk && src == dst->ap && eth->h_proto == htons(ETH_P_PAE) &&
         vwifi_offload_eapol(dst, skb)) {
@@ -2463,7 +2511,7 @@ static bool vwifi_forward(struct vwifi_vif *src,
 
     if (src->group != dst->group || !netif_running(dst->ndev) ||
         denylist_check(dst, src))
-        return false;
+        goto lost;
     if (sta->ap && sta->ap->csa.after && sta->ap->csa.block_tx)
         return false;
     /* Hotspot 2.0 can disable downstream group-addressed forwarding. */
@@ -2476,7 +2524,7 @@ static bool vwifi_forward(struct vwifi_vif *src,
 
     delay = vwifi_frame_delay(src, dst, eth->h_proto);
     if (delay < 0)
-        return false;
+        goto lost;
 
     copy = skb_copy(skb, GFP_ATOMIC);
     if (!copy)
@@ -2495,6 +2543,19 @@ static bool vwifi_forward(struct vwifi_vif *src,
         frame->skb = copy;
     }
     return true;
+
+lost:
+    /* Count only losses on the station's hop to its AP. Local queue
+     * limits and a closed controlled port are not radio failures.
+     */
+    if (src->radio->pkt_loss && src->ap == dst && !src->loss_reported &&
+        !is_multicast_ether_addr(eth->h_dest)) {
+        if (!src->lost_packets)
+            src->loss_due = jiffies + HZ;
+        if (++src->lost_packets == VWIFI_LOSS_THRESHOLD)
+            vwifi_check_loss(src);
+    }
+    return false;
 }
 
 static bool vwifi_send(struct vwifi_vif *src,
@@ -3770,6 +3831,7 @@ static void vwifi_unlink_sta(struct vwifi_vif *sta, bool leaving)
     list_del_init(&sta->bss_list);
     sta->ap = NULL;
     sta->cqm_last = 0;
+    vwifi_reset_loss(sta);
 }
 
 static void vwifi_disconnect_sta(struct vwifi_vif *sta, u16 reason, bool local)
@@ -5658,6 +5720,7 @@ static void vwifi_init_vif(struct vwifi_vif *vif,
     INIT_WORK(&vif->ws_scan_timeout, vwifi_scan_timeout_work);
     INIT_DELAYED_WORK(&vif->roam_work, vwifi_roam_work);
     INIT_WORK(&vif->cqm_work, vwifi_cqm_work);
+    INIT_DELAYED_WORK(&vif->loss_work, vwifi_loss_work);
     INIT_WORK(&vif->csa.work, vwifi_csa_work);
     vwifi_mgmt_init(&vif->mgmt, vif, &vif->wdev);
 }
@@ -5826,6 +5889,7 @@ static int vwifi_del_virtual_intf(struct wiphy *wiphy,
     cfg80211_unregister_wdev(wdev);
     vwifi_mgmt_deinit(&vif->mgmt);
     cancel_work_sync(&vif->cqm_work);
+    cancel_delayed_work_sync(&vif->loss_work);
     cancel_work_sync(&vif->ws_connect);
     cancel_work_sync(&vif->ws_disconnect);
     hash_for_each_safe (vif->bss_sta_table, bkt, tmp, entry, node) {
@@ -6921,6 +6985,8 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
             wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
         else if (!strcmp(name, "unprot_mlme"))
             bands->radio.unprot_mlme = true;
+        else if (!strcmp(name, "pkt_loss"))
+            bands->radio.pkt_loss = true;
         else if (!strcmp(name, "sae_offload"))
             wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
         else if (!strcmp(name, "psk_offload"))
