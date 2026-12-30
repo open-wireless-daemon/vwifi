@@ -379,6 +379,15 @@ frame. Injection has no TX status, so ACK rules do not consume a match.
 Registered listeners and the station SME receive frames through the
 same path as traffic from another radio.
 
+During a station scan, a broadcast Beacon or a Probe Response on a
+requested frequency contributes a BSS to the scan results. The response
+can be addressed to broadcast, the interface address or the temporary
+scan address. Both frame types need the 12 fixed bytes after the MAC
+header. vwifi passes the information elements unchanged to cfg80211.
+Frames outside the scan or on another frequency are lost. The
+[scan injection test](inject_scan.py) checks the BSSIDs and signal levels
+with `iw dev vw1 scan dump`.
+
 Deauthentication and Disassociation frames from the current AP disconnect
 the station. A station requiring MFP drops unprotected disconnect frames.
 With `unprot_mlme` enabled, vwifi also calls

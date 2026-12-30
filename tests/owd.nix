@@ -101,6 +101,7 @@ let
         ./owe.py
         ./sae.py
         ./sae_offload.py
+        ./inject_scan.py
         ./reassoc.py
         ./interfaces.py
         ./obss.py

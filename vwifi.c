@@ -1255,6 +1255,7 @@ static void vwifi_delay_mgmt(struct vwifi_vif *src,
                              int signal,
                              const u8 *buf,
                              size_t len,
+                             bool scan,
                              unsigned int delay_ms);
 static void vwifi_flush_frames(struct vwifi_vif *vif);
 
@@ -1282,7 +1283,8 @@ static void vwifi_report_obss(struct vwifi_vif *ap)
         if (vwifi_mgmt_blocked(verdict))
             continue;
         if (verdict.delay_ms) {
-            vwifi_delay_mgmt(ap, peer, freq, 0, frame, len, verdict.delay_ms);
+            vwifi_delay_mgmt(ap, peer, freq, 0, frame, len, false,
+                             verdict.delay_ms);
             continue;
         }
 
@@ -1410,39 +1412,68 @@ static struct ieee80211_channel *vwifi_mgmt_channel(struct vwifi_mgmt *mgmt)
     return NULL;
 }
 
-/* The simulated scan visits every requested frequency within one scan
- * timeout. Responses must arrive before scan_done on a probed channel.
- */
 static bool vwifi_can_probe(struct ieee80211_channel *chan)
 {
     return !(chan->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_IR |
                             IEEE80211_CHAN_RADAR));
 }
 
-static struct ieee80211_channel *vwifi_probe_channel(
-    const struct cfg80211_scan_request *req,
-    u32 freq,
-    const u8 *bssid)
+/* P2P devices listen for replies to their own probes. Local AP discovery
+ * on a station is offloaded, so only injection supplies raw scan results.
+ */
+static bool vwifi_scan_frame(struct vwifi_mgmt *dst,
+                             const struct ieee80211_mgmt *hdr,
+                             bool injected)
 {
+    if (dst->wdev->iftype == NL80211_IFTYPE_P2P_DEVICE)
+        return dst->scan && !is_multicast_ether_addr(hdr->da) &&
+               ieee80211_is_probe_resp(hdr->frame_control);
+    return injected && dst->wdev->iftype == NL80211_IFTYPE_STATION &&
+           (ieee80211_is_beacon(hdr->frame_control) ||
+            ieee80211_is_probe_resp(hdr->frame_control));
+}
+
+/* The scan covers all requested channels until completion. Stations can
+ * also hear broadcasts and replies to their interface address during a
+ * randomized scan.
+ */
+static struct ieee80211_channel *vwifi_scan_channel(
+    struct vwifi_mgmt *dst,
+    const struct ieee80211_mgmt *hdr,
+    u32 freq)
+{
+    const struct cfg80211_scan_request *req = dst->scan;
+    bool p2p = dst->wdev->iftype == NL80211_IFTYPE_P2P_DEVICE;
     int i;
 
-    if (is_valid_ether_addr(req->bssid) && !ether_addr_equal(req->bssid, bssid))
+    if (!req || (is_valid_ether_addr(req->bssid) &&
+                 !ether_addr_equal(req->bssid, hdr->bssid)))
         return NULL;
+
+    if (p2p) {
+        if (!ether_addr_equal(hdr->da, dst->vif->scan_addr))
+            return NULL;
+    } else if (!is_broadcast_ether_addr(hdr->da)) {
+        if (ieee80211_is_beacon(hdr->frame_control) ||
+            (!ether_addr_equal(hdr->da, dst->vif->scan_addr) &&
+             !ether_addr_equal(hdr->da, wdev_address(dst->wdev))))
+            return NULL;
+    }
 
     for (i = 0; i < req->n_channels; i++) {
         struct ieee80211_channel *chan = req->channels[i];
 
-        if (chan->center_freq == freq && vwifi_can_probe(chan))
+        if (chan->center_freq == freq && (!p2p || vwifi_can_probe(chan)))
             return chan;
     }
     return NULL;
 }
 
-static void vwifi_probe_response(struct wiphy *wiphy,
-                                 struct ieee80211_channel *chan,
-                                 int dbm,
-                                 struct ieee80211_mgmt *hdr,
-                                 size_t len)
+static void vwifi_scan_result(struct wiphy *wiphy,
+                              struct ieee80211_channel *chan,
+                              int dbm,
+                              struct ieee80211_mgmt *hdr,
+                              size_t len)
 {
     struct cfg80211_inform_bss data = {
         .chan = chan,
@@ -1467,21 +1498,19 @@ static void vwifi_ft_rx(struct vwifi_vif *sta,
 static struct ieee80211_channel *vwifi_mgmt_receiver(
     struct vwifi_mgmt *dst,
     const struct ieee80211_mgmt *hdr,
-    u32 freq)
+    u32 freq,
+    bool scan)
 {
-    bool multicast = is_multicast_ether_addr(hdr->da);
-    bool scan_resp =
-        dst->scan && !multicast && ieee80211_is_probe_resp(hdr->frame_control);
     struct ieee80211_channel *chan;
 
     if (!dst->running)
         return NULL;
-    if (!multicast &&
-        !ether_addr_equal(
-            hdr->da, scan_resp ? dst->vif->scan_addr : wdev_address(dst->wdev)))
+    if (scan)
+        return vwifi_scan_channel(dst, hdr, freq);
+    if (!is_multicast_ether_addr(hdr->da) &&
+        !ether_addr_equal(hdr->da, wdev_address(dst->wdev)))
         return NULL;
-    chan = scan_resp ? vwifi_probe_channel(dst->scan, freq, hdr->bssid)
-                     : vwifi_mgmt_channel(dst);
+    chan = vwifi_mgmt_channel(dst);
     return chan && chan->center_freq == freq ? chan : NULL;
 }
 
@@ -1539,7 +1568,8 @@ static void vwifi_mgmt_rx(struct vwifi_vif *src,
                           struct ieee80211_channel *chan,
                           int dbm,
                           u8 *buf,
-                          size_t len)
+                          size_t len,
+                          bool scan)
 {
     struct ieee80211_mgmt *hdr = (void *) buf;
     bool multicast = is_multicast_ether_addr(hdr->da);
@@ -1561,8 +1591,8 @@ static void vwifi_mgmt_rx(struct vwifi_vif *src,
     if (!dbm)
         dbm = dst->vif->ap_enabled ? vwifi_signal(src, dst->vif)
                                    : vwifi_signal(dst->vif, src);
-    if (dst->scan && !multicast && stype == IEEE80211_STYPE_PROBE_RESP)
-        vwifi_probe_response(dst->wdev->wiphy, chan, dbm, hdr, len);
+    if (scan)
+        vwifi_scan_result(dst->wdev->wiphy, chan, dbm, hdr, len);
     if (!multicast && stype == IEEE80211_STYPE_AUTH && src &&
         dst->vif->pending_ap == src && dst->vif->psk && dst->vif->psk->sae) {
         vwifi_sae_rx(dst->vif, hdr, len);
@@ -1619,11 +1649,13 @@ static bool vwifi_mgmt_deliver(struct vwifi_vif *src,
 
     list_for_each_entry (dst, &group->mgmt, list) {
         struct ieee80211_channel *chan;
+        bool scan;
 
         if ((src && src->radio == dst->vif->radio) ||
             (tx->receiver && dst->vif->radio != tx->receiver))
             continue;
-        chan = vwifi_mgmt_receiver(dst, hdr, tx->chan->center_freq);
+        scan = vwifi_scan_frame(dst, hdr, tx->receiver != NULL);
+        chan = vwifi_mgmt_receiver(dst, hdr, tx->chan->center_freq, scan);
         if (!chan)
             continue;
 
@@ -1652,9 +1684,9 @@ static bool vwifi_mgmt_deliver(struct vwifi_vif *src,
             hdr->frame_control |= cpu_to_le16(IEEE80211_FCTL_PROTECTED);
         if (verdict.delay_ms)
             vwifi_delay_mgmt(src, dst->vif, chan->center_freq, tx->signal,
-                             tx->buf, tx->len, verdict.delay_ms);
+                             tx->buf, tx->len, scan, verdict.delay_ms);
         else
-            vwifi_mgmt_rx(src, dst, chan, tx->signal, tx->buf, tx->len);
+            vwifi_mgmt_rx(src, dst, chan, tx->signal, tx->buf, tx->len, scan);
         /* The sender's TX status reports the frame as it submitted it. */
         if (protect)
             hdr->frame_control &= ~cpu_to_le16(IEEE80211_FCTL_PROTECTED);
@@ -1997,6 +2029,7 @@ struct vwifi_frame {
             u32 freq;
             int signal;
             size_t len;
+            bool scan;
         };
         u16 reason;
     };
@@ -2318,10 +2351,10 @@ static void vwifi_deliver_mgmt(struct vwifi_frame *frame)
     struct ieee80211_mgmt *hdr = (void *) frame->buf;
     struct ieee80211_channel *chan;
 
-    chan = vwifi_mgmt_receiver(&dst->mgmt, hdr, frame->freq);
+    chan = vwifi_mgmt_receiver(&dst->mgmt, hdr, frame->freq, frame->scan);
     if (chan)
         vwifi_mgmt_rx(src, &dst->mgmt, chan, frame->signal, frame->buf,
-                      frame->len);
+                      frame->len, frame->scan);
 }
 
 static void vwifi_deliver_frames(struct timer_list *timer)
@@ -2404,6 +2437,7 @@ static void vwifi_delay_mgmt(struct vwifi_vif *src,
                              int signal,
                              const u8 *buf,
                              size_t len,
+                             bool scan,
                              unsigned int delay_ms)
 {
     struct vwifi_frame *frame = vwifi_queue_frame(src, dst, delay_ms, len);
@@ -2414,6 +2448,7 @@ static void vwifi_delay_mgmt(struct vwifi_vif *src,
     frame->freq = freq;
     frame->signal = signal;
     frame->len = len;
+    frame->scan = scan;
     memcpy(frame->buf, buf, len);
 }
 
@@ -2619,8 +2654,8 @@ static void vwifi_p2p_scan_start(struct vwifi_vif *vif)
     kfree(tx);
 }
 
-/* Serialize completion with responses arriving from another radio's timer. */
-static void vwifi_p2p_scan_stop(struct vwifi_vif *vif)
+/* Stop management RX using the request before handing it to cfg80211. */
+static void vwifi_scan_stop(struct vwifi_vif *vif)
 {
     spin_lock_bh(&vif_list_lock);
     vif->mgmt.scan = NULL;
@@ -2633,9 +2668,8 @@ static void vwifi_scan_timeout_work(struct work_struct *w)
     struct cfg80211_scan_info info = {};
 
     inform_bss(vif);
-    if (vif->wdev.iftype == NL80211_IFTYPE_P2P_DEVICE)
-        vwifi_p2p_scan_stop(vif);
-    else
+    vwifi_scan_stop(vif);
+    if (vif->wdev.iftype != NL80211_IFTYPE_P2P_DEVICE)
         ibss_inform_bss(vif);
 
     mutex_lock(&vif->lock);
@@ -5241,10 +5275,19 @@ static int vwifi_scan(struct wiphy *wiphy,
         ether_addr_copy(vif->scan_addr, wdev_address(request->wdev));
     vif->scan_request = request;
 
-    mutex_unlock(&vif->lock);
+    if (vif->wdev.iftype == NL80211_IFTYPE_STATION) {
+        spin_lock_bh(&vif_list_lock);
+        vif->mgmt.scan = request;
+        spin_unlock_bh(&vif_list_lock);
+    }
 
-    if (!schedule_work(&vif->ws_scan))
+    if (!schedule_work(&vif->ws_scan)) {
+        vwifi_scan_stop(vif);
+        vif->scan_request = NULL;
+        mutex_unlock(&vif->lock);
         return -EBUSY;
+    }
+    mutex_unlock(&vif->lock);
     return 0;
 }
 
@@ -6434,7 +6477,7 @@ static void vwifi_abort_scan(struct vwifi_vif *vif)
 #endif
     cancel_work_sync(&vif->ws_scan_timeout);
     if (vif->scan_request) {
-        vwifi_p2p_scan_stop(vif);
+        vwifi_scan_stop(vif);
         cfg80211_scan_done(vif->scan_request, &info);
         vif->scan_request = NULL;
     }
@@ -7082,6 +7125,7 @@ static void vwifi_virtio_scan_complete(struct timer_list *t)
     if (mutex_lock_interruptible(&vif->lock))
         return;
 
+    vwifi_scan_stop(vif);
     cfg80211_scan_done(vif->scan_request, &info);
 
     vif->scan_request = NULL;
@@ -8239,6 +8283,9 @@ static int vwifi_inject(struct vwifi_radio *radio, int argc, char **argv)
     if (hex2bin(frame->buf, argv[3], len) ||
         (hdr->frame_control & cpu_to_le16(IEEE80211_FCTL_VERS)) ||
         len < ieee80211_hdrlen(hdr->frame_control) ||
+        ((ieee80211_is_beacon(hdr->frame_control) ||
+          ieee80211_is_probe_resp(hdr->frame_control)) &&
+         len < DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN) ||
         (!ieee80211_is_mgmt(hdr->frame_control) &&
          !ieee80211_is_data_present(hdr->frame_control)))
         goto out;
