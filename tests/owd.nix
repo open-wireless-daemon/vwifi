@@ -86,6 +86,7 @@ let
         ./obss.py
         ./p2p.py
         ./mgmt.py
+        ./inject.py
         ./delay.py
         ./dpp.py
         ./scans.py

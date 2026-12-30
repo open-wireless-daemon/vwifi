@@ -270,6 +270,7 @@ and check that every wiphy name becomes available again.
 | `signal STA_PHY AP_PHY DBM` | Set the signal for scans, station statistics and RSSI threshold events. Range is −127 through −1 dBm, default −50. |
 | `filter SRC_PHY DST_PHY ETHERTYPE DELAY_MS` | Set one directional rule per radio hop. Use `0x888e` for EAPOL or `0` for all frames. Exact matches take precedence. Use `-1` to drop, `1`–`60000` to delay, or `0` to clear. |
 | `mgmt_filter SRC_PHY DST_PHY SUBTYPE COUNT [[OFFSET] HEX] [action=ACTION] [delay=MS]` | Match management frames, including local connection exchanges. The default action is `drop` unless a delay is given. |
+| `inject DST_PHY FREQ HEX [signal=DBM]` | Deliver one received 802.11 management or data frame to a radio listening on the given frequency in MHz. |
 | `roam STA_PHY TARGET_BSSID [DELAY_MS]` | Move a connected station to another active AP with the same SSID and privacy setting. Requires firmware roaming on the station radio. |
 | `disconnect STA_PHY REASON` | Simulate an AP disconnect with the given IEEE 802.11 reason code. |
 
@@ -290,6 +291,9 @@ or repeated options cause the command to fail.
   `ft_psk_generate_local=1` and `ft_over_ds=0` in the same mobility
   domain. Leave `assocresp_elements` unset. The optional `roam` delay
   is for device AP SME only.
+- `features=unprot_mlme` reports unprotected Deauthentication and
+  Disassociation frames dropped under management frame protection (MFP)
+  to userspace. See [frame injection](#frame-injection).
 - `iftype_disable` accepts `station`, `ap`, `adhoc`, `p2p_device`, `p2p_client`, `p2p_go`
   and `mesh_point`. Disabling an unsupported mode has no effect. The
   initial interface uses the first remaining mode in the order station,
@@ -328,6 +332,71 @@ EtherType-specific rules and positive delays only affect data frames.
 
 Data and management frames share a delay queue of up to 128 frames per group.
 Disconnecting a station discards its queued frames and preserves its rules.
+
+### Frame injection
+
+Give `inject` a complete MAC header and body in hex without separators,
+radiotap header or FCS. Only the named radio in the writer's group can
+receive the frame. A successful write can still lose a frame to a channel
+or address mismatch or a filter. Invalid hex and short headers fail with
+`EINVAL`. An unknown radio returns `ENODEV`.
+
+For management frames, address 2 selects the transmitting interface in
+the group. Its signal and filter rules apply. An unknown transmitter
+defaults to −50 dBm and can match `mgmt_filter` rules with a wildcard
+source. Use `signal=DBM` (−127 to −1) to override the signal for this
+frame. Injection has no TX status, so ACK rules do not consume a match.
+Registered listeners and the station SME receive frames through the
+same path as traffic from another radio.
+
+Deauthentication and Disassociation frames from the current AP disconnect
+the station. A station requiring MFP drops unprotected disconnect frames.
+With `unprot_mlme` enabled, vwifi also calls
+`cfg80211_rx_unprot_mlme_mgmt()` so OWD can send an SA Query. The
+[injection tests](inject.py) check both the request and the AP's reply.
+vwifi does not run SA Query itself or verify management frame integrity.
+
+Keys are not simulated. On a link where the station requires MFP, the
+receiver's copy of a unicast robust management frame sent by either end
+has the Protected bit set, as it would after decryption. hostapd drops
+robust Action frames without it. Injected frames are delivered exactly
+as given.
+
+For data, use a plaintext From DS frame from the associated AP on its
+channel. Address 1 is the station or a group address, address 2 is the
+BSSID and address 3 becomes the Ethernet source. The driver removes
+the 802.11 and LLC/SNAP headers and applies the usual data filters and
+port authorization checks. It drops fragments and A-MSDUs.
+
+An associated station accepts plaintext EAPOL before and after pairwise
+key installation, even while the controlled port is closed. OWD receives
+it through a packet socket unless PSK offload consumes it in the driver.
+The test checks the received Ethernet bytes after the handshake. Other
+plaintext data requires authorization at both ends. Installing a key
+does not add an encryption check to the simulated link.
+
+#### Comparison with Linux drivers
+
+Across the five pinned kernels, mac80211 reports unprotected disconnects
+dropped under MFP through `cfg80211_rx_unprot_mlme_mgmt()`. No in-tree
+FullMAC driver calls it. The direct calls in iwlwifi concern beacon
+protection. This is why vwifi leaves `unprot_mlme` off by default.
+
+brcmfmac sets the firmware's `mfp` option in `brcmf_set_key_mgmt()` and
+receives link events. Infineon's [FMAC release notes, sections 2.3.3 and
+2.3.7](https://www.infineon.com/assets/row/public/documents/30/44/infineon-infineon-linux-wi-fi-driver-fmac-v2024-1115-release-notes-usermanual-en.pdf#page=7)
+document SA Query handling in CYW54591, CYW55571, CYW55572 and CYW55573
+firmware.
+qtnfmac and wilc1000 also pass MFP settings to firmware. Their Linux
+sources do not establish which firmware versions run SA Query. The
+staging rtl8723bs driver initiates the query itself in `rtw_recv.c`.
+
+brcmfmac passes Ethernet frames from firmware to `netif_rx()` without
+checking whether EAPOL was encrypted. Its source does not reveal what
+the firmware filters out. In rtl8723bs, `portctrl()` allows EAPOL even
+while the port is closed. In mac80211, `ieee80211_frame_allowed()` accepts
+plaintext EAPOL addressed to the station or the PAE group even after key
+installation.
 
 ### Management frame rules
 

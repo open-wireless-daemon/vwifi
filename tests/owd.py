@@ -11,6 +11,10 @@ def control(command: str) -> None:
     machine.succeed(f"echo '{command}' > {ctl}")
 
 
+def frame_header(fc: str, receiver: str, sender: str, addr3: str) -> str:
+    return f"{fc}0000{receiver}{sender}{addr3}0000".replace(":", "")
+
+
 def wait(command: str) -> None:
     machine.wait_until_succeeds(command, timeout=timeout)
 
@@ -173,6 +177,14 @@ vht_oper_centr_freq_seg0_idx=42""")
         machine.succeed("timeout 20 iwctl --passphrase test-passphrase station vw1 connect vwifi-pmf")
         connected(3, "00:76:77:33:00:00", 2462)
         machine.succeed(f"hostapd_cli -i vw3 sta {sta_mac} | grep -F '[MFP]'")
+
+    with subtest("Ignore an unprotected disassociation without host reporting"):
+        ap3 = "00:76:77:33:00:00"
+        control("mgmt_filter vw_phy3 vw_phy1 a0 1 0700 action=pass")
+        control(f"inject vw_phy1 2462 {frame_header('a000', sta_mac, ap3, ap3)}0700")
+        machine.succeed(f"grep -Fx 'mgmt_filter vw_phy3 vw_phy1 a0 0 24 0700 action=pass' {ctl}")
+        connected(3, ap3, 2462)
+        machine.fail("journalctl -u owd -I | grep 'unprotected disconnect event'")
 
     with subtest("Disable downstream group forwarding on a running AP"):
         # Toggle the DGAF bit in the Hotspot 2.0 Indication element.

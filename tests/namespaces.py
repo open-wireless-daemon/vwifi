@@ -145,6 +145,7 @@ with subtest("Read radio and rule state from the creating namespace"):
 with subtest("Reject controls from outside the creator group with ENODEV"):
     for cmd in ["signal red-sta blue-ap -99", "filter blue-ap blue-sta 0 -1",
                 "mgmt_filter red-sta blue-ap d0 -1",
+                f"inject blue-sta 2437 {frame_header('a000', group_sta, group_bssid, group_bssid)}0700",
                 f"roam blue-sta {group_bssid}", "disconnect blue-sta 3", "del blue-ap"]:
         assert "No such device" in machine.fail(ns_command("red", cmd) + " 2>&1")
     machine.succeed("ip netns exec blue iw dev client link | grep -- '-42 dBm'")

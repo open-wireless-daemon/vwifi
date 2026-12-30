@@ -63,17 +63,21 @@ Use `add` and `del` to manage radios, `signal` to set received power,
 `roam` to trigger a firmware roam and `disconnect` to simulate an AP
 disconnect. Use `filter` to drop or delay data and `mgmt_filter` to
 count, drop or delay management frames or suppress just the ACK.
+Use [`inject`](tests/README.md#frame-injection) to supply a received
+802.11 management or data frame to one virtual radio.
 [Reading the file](tests/README.md#reading-the-control-file) lists the
 group's radios, overrides, rules and remaining counts.
 
-The optional `features=` list on `add` accepts three names, off by default.
+All features in the optional `features=` list on `add` are off by default.
 
 - `fw_roam` advertises firmware roaming on a station.
 - `psk_offload` runs the WPA2-PSK four-way handshake in the station driver
   using the PMK supplied by OWD. The AP verifies the handshake.
 - `ap_mlme` lets hostapd exchange management frames with the station.
   For [over-the-air FT-PSK roaming](tests/ft.py), enable this on both APs
-  and the two station features on the client. Use CCMP with PMF disabled.
+  and `fw_roam,psk_offload` on the client. Use CCMP with PMF disabled.
+- `unprot_mlme` reports unprotected disconnect frames dropped by a station
+  using management frame protection so OWD can initiate an SA Query.
 
 See the [radio options](tests/README.md#commands) for disabling individual
 interface types and ciphers, and for the supported FT configuration.

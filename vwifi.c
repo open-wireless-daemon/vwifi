@@ -136,6 +136,9 @@ struct vwifi_mgmt {
     unsigned long roc_due;
     struct list_head tx_queue;
     unsigned int pending;
+
+    struct sk_buff_head unprot_queue;
+    struct work_struct unprot_work;
 };
 
 /* SME stands for "station management entity" */
@@ -227,7 +230,7 @@ struct vwifi_radio {
     struct vwifi_group *group;
     struct wiphy *wiphy;
     struct vwifi_vif *primary;
-    bool ready;
+    bool ready, unprot_mlme;
     s32 tx_power;
     struct work_struct sae_work;
 };
@@ -1203,6 +1206,7 @@ static bool vwifi_mgmt_blocked(struct vwifi_mgmt_verdict verdict)
 static void vwifi_delay_mgmt(struct vwifi_vif *src,
                              struct vwifi_vif *dst,
                              u32 freq,
+                             int signal,
                              const u8 *buf,
                              size_t len,
                              unsigned int delay_ms);
@@ -1232,7 +1236,7 @@ static void vwifi_report_obss(struct vwifi_vif *ap)
         if (vwifi_mgmt_blocked(verdict))
             continue;
         if (verdict.delay_ms) {
-            vwifi_delay_mgmt(ap, peer, freq, frame, len, verdict.delay_ms);
+            vwifi_delay_mgmt(ap, peer, freq, 0, frame, len, verdict.delay_ms);
             continue;
         }
 
@@ -1282,6 +1286,9 @@ static enum hrtimer_restart vwifi_beacon(struct hrtimer *timer)
 struct vwifi_mgmt_frame {
     struct list_head list;
     struct ieee80211_channel *chan;
+    /* Injection targets one receiver and can override its RSSI. */
+    struct vwifi_radio *receiver;
+    int signal;
     u64 cookie;
     unsigned long due;
     unsigned int wait;
@@ -1432,18 +1439,78 @@ static struct ieee80211_channel *vwifi_mgmt_receiver(
     return chan && chan->center_freq == freq ? chan : NULL;
 }
 
+static void vwifi_disconnect_sta(struct vwifi_vif *sta, u16 reason, bool local);
+
+/* Management RX can run from a timer with vif_list_lock held. The
+ * cfg80211 notification may sleep, so keep the frame until process context.
+ */
+static void vwifi_unprot_work(struct work_struct *work)
+{
+    struct vwifi_mgmt *mgmt = container_of(work, struct vwifi_mgmt, unprot_work);
+    struct sk_buff *skb;
+
+    while ((skb = skb_dequeue(&mgmt->unprot_queue))) {
+        cfg80211_rx_unprot_mlme_mgmt(mgmt->wdev->netdev, skb->data, skb->len);
+        consume_skb(skb);
+    }
+}
+
+static void vwifi_rx_disconnect(struct vwifi_vif *sta,
+                                const struct ieee80211_mgmt *hdr,
+                                size_t len)
+{
+    struct vwifi_mgmt *mgmt = &sta->mgmt;
+    size_t hdrlen = ieee80211_hdrlen(hdr->frame_control);
+    struct sk_buff *skb;
+
+    if (!sta->ap || len < hdrlen + sizeof(__le16) ||
+        !ether_addr_equal(hdr->sa, sta->bssid) ||
+        !ether_addr_equal(hdr->bssid, sta->bssid))
+        return;
+
+    if (sta->mfp && !ieee80211_has_protected(hdr->frame_control)) {
+        if (!sta->radio->unprot_mlme ||
+            skb_queue_len(&mgmt->unprot_queue) >= VWIFI_MGMT_MAX_PENDING)
+            return;
+        skb = alloc_skb(len, GFP_ATOMIC);
+        if (!skb)
+            return;
+        skb_put_data(skb, hdr, len);
+        skb_queue_tail(&mgmt->unprot_queue, skb);
+        schedule_work(&mgmt->unprot_work);
+        return;
+    }
+    vwifi_disconnect_sta(sta, get_unaligned_le16((const u8 *) hdr + hdrlen),
+                         false);
+}
+
 static void vwifi_mgmt_rx(struct vwifi_vif *src,
                           struct vwifi_mgmt *dst,
                           struct ieee80211_channel *chan,
+                          int dbm,
                           u8 *buf,
                           size_t len)
 {
     struct ieee80211_mgmt *hdr = (void *) buf;
     bool multicast = is_multicast_ether_addr(hdr->da);
     u16 stype = le16_to_cpu(hdr->frame_control) & IEEE80211_FCTL_STYPE;
-    int dbm = dst->vif->ap_enabled ? vwifi_signal(src, dst->vif)
-                                   : vwifi_signal(dst->vif, src);
 
+    if (stype == IEEE80211_STYPE_DEAUTH || stype == IEEE80211_STYPE_DISASSOC)
+        vwifi_rx_disconnect(dst->vif, hdr, len);
+
+    if (!src && !dbm)
+        dbm = -50;
+    if (stype == IEEE80211_STYPE_BEACON && dst->vif->ap_enabled &&
+        (dst->wdev->wiphy->flags & WIPHY_FLAG_REPORTS_OBSS)) {
+        if (len >= DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN)
+            cfg80211_report_obss_beacon(dst->wdev->wiphy, buf, len,
+                                        chan->center_freq,
+                                        dbm ?: vwifi_signal(dst->vif, src));
+        return;
+    }
+    if (!dbm)
+        dbm = dst->vif->ap_enabled ? vwifi_signal(src, dst->vif)
+                                   : vwifi_signal(dst->vif, src);
     if (dst->scan && !multicast && stype == IEEE80211_STYPE_PROBE_RESP)
         vwifi_probe_response(dst->wdev->wiphy, chan, dbm, hdr, len);
     if (!multicast && dst->vif->ft && dst->vif->pending_ap == src &&
@@ -1464,7 +1531,7 @@ static void vwifi_mgmt_rx(struct vwifi_vif *src,
 /* Keys are not simulated, but the receiver of a robust management frame
  * on a link with management frame protection still has to see that the
  * peer protected it. A real receiver keeps the Protected bit after
- * decryption.
+ * decryption. An injected frame stays as given, even from a peer's address.
  */
 static bool vwifi_mgmt_protected(struct vwifi_vif *src,
                                  struct vwifi_vif *dst,
@@ -1482,9 +1549,10 @@ static bool vwifi_mgmt_protected(struct vwifi_vif *src,
     return vwifi_is_client(sta) && sta->mfp && sta->ap == ap;
 }
 
-static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
+static bool vwifi_mgmt_deliver(struct vwifi_vif *src,
                                struct vwifi_mgmt_frame *tx)
 {
+    struct vwifi_group *group = tx->receiver ? tx->receiver->group : src->group;
     struct ieee80211_mgmt *hdr = (void *) tx->buf;
     bool multicast = is_multicast_ether_addr(hdr->da);
     struct vwifi_mgmt *dst;
@@ -1494,10 +1562,11 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
     struct vwifi_mgmt_verdict verdict = {.action = VWIFI_MGMT_PASS};
     bool ack = false, protect;
 
-    list_for_each_entry (dst, &src->vif->group->mgmt, list) {
+    list_for_each_entry (dst, &group->mgmt, list) {
         struct ieee80211_channel *chan;
 
-        if (src->wdev->wiphy == dst->wdev->wiphy)
+        if ((src && src->radio == dst->vif->radio) ||
+            (tx->receiver && dst->vif->radio != tx->receiver))
             continue;
         chan = vwifi_mgmt_receiver(dst, hdr, tx->chan->center_freq);
         if (!chan)
@@ -1508,30 +1577,29 @@ static bool vwifi_mgmt_deliver(struct vwifi_mgmt *src,
          */
         if (dst->vif->radio != last_radio) {
             last_radio = dst->vif->radio;
-            verdict =
-                vwifi_mgmt_match(src->vif, dst->vif, tx->buf, tx->len, path);
+            verdict = vwifi_mgmt_match(src, dst->vif, tx->buf, tx->len, path);
         }
         if (verdict.action == VWIFI_MGMT_DROP)
             continue;
 
         /* A radio ACKs addressed frames independently of userspace watches. */
-        if (!multicast && verdict.action != VWIFI_MGMT_DROP_ACK &&
-            !vwifi_blocked(dst->vif, src->vif))
+        if (src && !multicast && verdict.action != VWIFI_MGMT_DROP_ACK &&
+            !vwifi_blocked(dst->vif, src))
             ack = true;
         if (verdict.action == VWIFI_MGMT_ACK_ONLY)
             continue;
         /* Only RX is deferred. A response wait and its TX status still
          * belong to this transmission, independent of the queued copy.
          */
-        protect =
-            vwifi_mgmt_protected(src->vif, dst->vif, tx->buf, tx->len);
+        protect = !tx->receiver &&
+                  vwifi_mgmt_protected(src, dst->vif, tx->buf, tx->len);
         if (protect)
             hdr->frame_control |= cpu_to_le16(IEEE80211_FCTL_PROTECTED);
         if (verdict.delay_ms)
-            vwifi_delay_mgmt(src->vif, dst->vif, chan->center_freq, tx->buf,
-                             tx->len, verdict.delay_ms);
+            vwifi_delay_mgmt(src, dst->vif, chan->center_freq, tx->signal,
+                             tx->buf, tx->len, verdict.delay_ms);
         else
-            vwifi_mgmt_rx(src->vif, dst, chan, tx->buf, tx->len);
+            vwifi_mgmt_rx(src, dst, chan, tx->signal, tx->buf, tx->len);
         /* The sender's TX status reports the frame as it submitted it. */
         if (protect)
             hdr->frame_control &= ~cpu_to_le16(IEEE80211_FCTL_PROTECTED);
@@ -1615,7 +1683,7 @@ static void vwifi_mgmt_timer(struct timer_list *timer)
 
             if (dwell && dwell != tx->chan)
                 break;
-            ack = vwifi_mgmt_deliver(mgmt, tx);
+            ack = vwifi_mgmt_deliver(mgmt->vif, tx);
 
             if (tx->report_status)
                 cfg80211_mgmt_tx_status(mgmt->wdev, tx->cookie, tx->buf,
@@ -1646,6 +1714,8 @@ static void vwifi_mgmt_init(struct vwifi_mgmt *mgmt,
     mgmt->vif = vif;
     timer_setup(&mgmt->timer, vwifi_mgmt_timer, 0);
     INIT_LIST_HEAD(&mgmt->tx_queue);
+    skb_queue_head_init(&mgmt->unprot_queue);
+    INIT_WORK(&mgmt->unprot_work, vwifi_unprot_work);
     spin_lock_bh(&vif_list_lock);
     /* Keep each radio's endpoints adjacent for vwifi_mgmt_deliver(). */
     list_for_each_entry (pos, &vif->group->mgmt, list) {
@@ -1677,6 +1747,7 @@ static void vwifi_mgmt_stop(struct vwifi_mgmt *mgmt)
     list_for_each_entry_safe (tx, tmp, &mgmt->tx_queue, list)
         vwifi_mgmt_cancel_tx(mgmt, tx);
     spin_unlock_bh(&vif_list_lock);
+    cancel_work_sync(&mgmt->unprot_work);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 84)
     timer_delete_sync(&mgmt->timer);
 #else
@@ -1869,6 +1940,7 @@ struct vwifi_frame {
         struct sk_buff *skb;
         struct {
             u32 freq;
+            int signal;
             size_t len;
         };
         u16 reason;
@@ -1965,11 +2037,11 @@ static struct vwifi_mgmt_verdict vwifi_mgmt_match(struct vwifi_vif *src,
 {
     struct vwifi_mgmt_filter *rule;
 
-    if (vwifi_blocked(src, dst))
+    if (src && vwifi_blocked(src, dst))
         return (struct vwifi_mgmt_verdict) {.action = VWIFI_MGMT_DROP};
 
-    list_for_each_entry (rule, &src->group->mgmt_filters, list) {
-        if (!rule->count || (rule->src && rule->src != src->radio) ||
+    list_for_each_entry (rule, &dst->group->mgmt_filters, list) {
+        if (!rule->count || (rule->src && (!src || rule->src != src->radio)) ||
             (rule->dst && rule->dst != dst->radio))
             continue;
         if (rule->subtype != U8_MAX && (!len || rule->subtype != buf[0]))
@@ -2063,6 +2135,7 @@ static void vwifi_flush_frames(struct vwifi_vif *vif)
 {
     struct vwifi_frame *frame, *tmp;
 
+    skb_queue_purge(&vif->mgmt.unprot_queue);
     list_for_each_entry_safe (frame, tmp, &vif->group->frames, list) {
         if (frame->src != vif && frame->dst != vif)
             continue;
@@ -2089,7 +2162,6 @@ static void vwifi_purge_filters(struct vwifi_radio *radio)
 
 static void vwifi_abort_scan(struct vwifi_vif *vif);
 static void vwifi_fail_connect(struct vwifi_vif *sta, int status);
-static void vwifi_disconnect_sta(struct vwifi_vif *sta, u16 reason, bool local);
 
 static int vwifi_ndo_stop(struct net_device *dev)
 {
@@ -2163,17 +2235,10 @@ static void vwifi_deliver_mgmt(struct vwifi_frame *frame)
     struct ieee80211_mgmt *hdr = (void *) frame->buf;
     struct ieee80211_channel *chan;
 
-    if (ieee80211_is_beacon(hdr->frame_control) && dst->ap_enabled &&
-        (dst->wdev.wiphy->flags & WIPHY_FLAG_REPORTS_OBSS)) {
-        if (dst->chandef.chan->center_freq == frame->freq)
-            cfg80211_report_obss_beacon(dst->wdev.wiphy, frame->buf, frame->len,
-                                        frame->freq, vwifi_signal(dst, src));
-        return;
-    }
-
     chan = vwifi_mgmt_receiver(&dst->mgmt, hdr, frame->freq);
     if (chan)
-        vwifi_mgmt_rx(src, &dst->mgmt, chan, frame->buf, frame->len);
+        vwifi_mgmt_rx(src, &dst->mgmt, chan, frame->signal, frame->buf,
+                      frame->len);
 }
 
 static void vwifi_deliver_frames(struct timer_list *timer)
@@ -2224,7 +2289,7 @@ static struct vwifi_frame *vwifi_queue_frame(struct vwifi_vif *src,
                                              unsigned int delay_ms,
                                              size_t len)
 {
-    struct vwifi_group *group = src->group;
+    struct vwifi_group *group = dst->group;
     struct vwifi_frame *frame, *pos;
 
     if (group->pending >= VWIFI_MAX_PENDING)
@@ -2253,6 +2318,7 @@ static struct vwifi_frame *vwifi_queue_frame(struct vwifi_vif *src,
 static void vwifi_delay_mgmt(struct vwifi_vif *src,
                              struct vwifi_vif *dst,
                              u32 freq,
+                             int signal,
                              const u8 *buf,
                              size_t len,
                              unsigned int delay_ms)
@@ -2263,13 +2329,14 @@ static void vwifi_delay_mgmt(struct vwifi_vif *src,
         return;
     frame->type = VWIFI_MGMT;
     frame->freq = freq;
+    frame->signal = signal;
     frame->len = len;
     memcpy(frame->buf, buf, len);
 }
 
-static bool vwifi_send(struct vwifi_vif *src,
-                       struct vwifi_vif *dst,
-                       struct sk_buff *skb)
+static bool vwifi_forward(struct vwifi_vif *src,
+                          struct vwifi_vif *dst,
+                          struct sk_buff *skb)
 {
     const struct ethhdr *eth = (const struct ethhdr *) skb->data;
     struct vwifi_vif *sta = vwifi_is_client(src) ? src : dst;
@@ -2280,6 +2347,10 @@ static bool vwifi_send(struct vwifi_vif *src,
         denylist_check(dst, src))
         return false;
     if (sta->ap && sta->ap->csa.after && sta->ap->csa.block_tx)
+        return false;
+    /* Hotspot 2.0 can disable downstream group-addressed forwarding. */
+    if (src->ap_enabled && src->beacon.dgaf_disabled &&
+        is_multicast_ether_addr(eth->h_dest) && eth->h_proto != htons(ETH_P_PAE))
         return false;
     if (vwifi_is_client(sta) && eth->h_proto != htons(ETH_P_PAE) &&
         (!sta->sta_authorized || !sta->ap_authorized))
@@ -2305,7 +2376,15 @@ static bool vwifi_send(struct vwifi_vif *src,
         frame->type = VWIFI_DATA;
         frame->skb = copy;
     }
+    return true;
+}
 
+static bool vwifi_send(struct vwifi_vif *src,
+                       struct vwifi_vif *dst,
+                       struct sk_buff *skb)
+{
+    if (!vwifi_forward(src, dst, skb))
+        return false;
     src->stats.tx_packets++;
     src->stats.tx_bytes += skb->len;
     src->active_time = jiffies;
@@ -2319,13 +2398,6 @@ static bool vwifi_ap_tx(struct vwifi_vif *ap,
     const struct ethhdr *eth = (const struct ethhdr *) skb->data;
     struct vwifi_vif *sta;
     bool sent = false;
-
-    /* Hotspot 2.0 disables downstream group-addressed forwarding. This
-     * also covers group traffic relayed from another station.
-     */
-    if (ap->beacon.dgaf_disabled && is_multicast_ether_addr(eth->h_dest) &&
-        eth->h_proto != htons(ETH_P_PAE))
-        return false;
 
     list_for_each_entry (sta, &ap->bss_list, bss_list) {
         if (sta == origin ||
@@ -2456,7 +2528,7 @@ static void vwifi_p2p_scan_start(struct vwifi_vif *vif)
             spin_lock_bh(&vif_list_lock);
             if (mgmt->running) {
                 mgmt->scan = req;
-                vwifi_mgmt_deliver(mgmt, tx);
+                vwifi_mgmt_deliver(vif, tx);
             }
             spin_unlock_bh(&vif_list_lock);
         }
@@ -3465,7 +3537,7 @@ static void vwifi_leave_ap(struct vwifi_vif *sta, struct vwifi_vif *ap)
     ether_addr_copy(hdr->bssid, ap->bssid);
     hdr->u.deauth.reason_code = cpu_to_le16(WLAN_REASON_DEAUTH_LEAVING);
     if (tx->chan)
-        vwifi_mgmt_deliver(&sta->mgmt, tx);
+        vwifi_mgmt_deliver(sta, tx);
     kfree(tx);
 }
 
@@ -3803,7 +3875,7 @@ static int vwifi_ft_tx(struct vwifi_vif *sta, const u8 *auth, size_t auth_len)
     }
     if (len >= 0) {
         tx->len = pos - tx->buf + len;
-        len = vwifi_mgmt_deliver(&sta->mgmt, tx) ? 0 : -ETIMEDOUT;
+        len = vwifi_mgmt_deliver(sta, tx) ? 0 : -ETIMEDOUT;
     }
     kfree(tx);
     return len;
@@ -6135,6 +6207,8 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
     while ((name = strsep(&features, ","))) {
         if (!strcmp(name, "fw_roam"))
             wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
+        else if (!strcmp(name, "unprot_mlme"))
+            bands->radio.unprot_mlme = true;
         else if (!strcmp(name, "psk_offload"))
             wiphy_ext_feature_set(wiphy,
                                   NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
@@ -7397,6 +7471,123 @@ static int vwifi_set_mgmt_filter(struct vwifi_group *group,
     return 0;
 }
 
+/* An injected frame has no TX cookie. If the transmitter is a simulated
+ * peer, its radio's filters and signal still apply. Other transmitters can
+ * only match rules with a wildcard source.
+ */
+static void vwifi_inject_mgmt(struct vwifi_mgmt_frame *frame)
+{
+    struct ieee80211_mgmt *hdr = (void *) frame->buf;
+    struct vwifi_group *group = frame->receiver->group;
+    struct vwifi_mgmt *peer;
+    struct vwifi_vif *src = NULL;
+
+    list_for_each_entry (peer, &group->mgmt, list) {
+        if (!peer->running || !ether_addr_equal(wdev_address(peer->wdev),
+                                                hdr->sa))
+            continue;
+        src = peer->vif;
+        if (src->ap_enabled)
+            break;
+    }
+    vwifi_mgmt_deliver(src, frame);
+}
+
+/* The simulated data link carries plaintext Ethernet frames. Decapsulate
+ * each copy for the receiving station before applying the common controlled
+ * port, forwarding and delay rules. Do not charge a peer for a transmission.
+ */
+static int vwifi_inject_data(struct vwifi_mgmt_frame *frame)
+{
+    struct ieee80211_hdr *hdr = (void *) frame->buf;
+    struct vwifi_group *group = frame->receiver->group;
+    struct vwifi_mgmt *dst;
+
+    if (!ieee80211_has_fromds(hdr->frame_control) ||
+        ieee80211_has_tods(hdr->frame_control) ||
+        ieee80211_has_protected(hdr->frame_control) ||
+        (ieee80211_is_data_qos(hdr->frame_control) &&
+         (*ieee80211_get_qos_ctl(hdr) & IEEE80211_QOS_CTL_A_MSDU_PRESENT)))
+        return 0;
+
+    list_for_each_entry (dst, &group->mgmt, list) {
+        struct vwifi_vif *sta = dst->vif;
+        struct ieee80211_channel *chan;
+        struct sk_buff *skb;
+
+        if (sta->radio != frame->receiver || !dst->running || !sta->ap ||
+            !sta->ap->ap_enabled || !ether_addr_equal(hdr->addr2, sta->bssid))
+            continue;
+        if (!is_multicast_ether_addr(hdr->addr1) &&
+            !ether_addr_equal(hdr->addr1, sta->ndev->dev_addr))
+            continue;
+        chan = vwifi_mgmt_channel(dst);
+        if (!chan || chan->center_freq != frame->chan->center_freq ||
+            chan->center_freq != sta->ap->chandef.chan->center_freq)
+            continue;
+        /* dev_forward_skb() compares the sending and receiving netns. */
+        skb = netdev_alloc_skb(sta->ap->ndev, frame->len);
+        if (!skb)
+            return -ENOMEM;
+        skb_put_data(skb, frame->buf, frame->len);
+        if (!ieee80211_data_to_8023(skb, sta->ndev->dev_addr,
+                                    sta->wdev.iftype))
+            vwifi_forward(sta->ap, sta, skb);
+        consume_skb(skb);
+    }
+    return 0;
+}
+
+/* inject DST_PHY FREQ HEX [signal=DBM] */
+static int vwifi_inject(struct vwifi_radio *radio, int argc, char **argv)
+{
+    struct vwifi_mgmt_frame *frame;
+    struct ieee80211_hdr *hdr;
+    int dbm = 0, ret = -EINVAL;
+    unsigned int freq;
+    size_t len;
+
+    if ((argc != 4 && argc != 5) || kstrtouint(argv[2], 10, &freq) || !freq)
+        return -EINVAL;
+    if (argc == 5 && (strncmp(argv[4], "signal=", 7) ||
+                      kstrtoint(argv[4] + 7, 10, &dbm) || dbm < -127 ||
+                      dbm >= 0))
+        return -EINVAL;
+    len = strlen(argv[3]);
+    if (len % 2 || len / 2 < DOT11_MGMT_HDR_LEN ||
+        len / 2 > IEEE80211_MAX_FRAME_LEN)
+        return -EINVAL;
+    len /= 2;
+    frame = kzalloc(struct_size(frame, buf, len), GFP_KERNEL);
+    if (!frame)
+        return -ENOMEM;
+    hdr = (void *) frame->buf;
+    if (hex2bin(frame->buf, argv[3], len) ||
+        (hdr->frame_control & cpu_to_le16(IEEE80211_FCTL_VERS)) ||
+        len < ieee80211_hdrlen(hdr->frame_control) ||
+        (!ieee80211_is_mgmt(hdr->frame_control) &&
+         !ieee80211_is_data_present(hdr->frame_control)))
+        goto out;
+
+    frame->receiver = radio;
+    frame->signal = dbm;
+    frame->len = len;
+    frame->chan = ieee80211_get_channel(radio->wiphy, freq);
+    ret = 0;
+    if (!frame->chan || ieee80211_is_frag(hdr))
+        goto out;
+
+    spin_lock_bh(&vif_list_lock);
+    if (ieee80211_is_mgmt(hdr->frame_control))
+        vwifi_inject_mgmt(frame);
+    else
+        ret = vwifi_inject_data(frame);
+    spin_unlock_bh(&vif_list_lock);
+out:
+    kfree(frame);
+    return ret;
+}
+
 /* Use wiphy names because interface names can repeat across namespaces. */
 static int vwifi_control(struct net *net, int argc, char **argv)
 {
@@ -7426,6 +7617,8 @@ static int vwifi_control(struct net *net, int argc, char **argv)
     radio = vwifi_find_radio(group, argv[1]);
     if (!radio)
         return -ENODEV;
+    if (!strcmp(argv[0], "inject"))
+        return vwifi_inject(radio, argc, argv);
     if ((argc == 4 && !strcmp(argv[0], "signal")) ||
         (argc == 5 && !strcmp(argv[0], "filter"))) {
         peer = vwifi_find_radio(group, argv[2]);
@@ -7483,20 +7676,23 @@ static ssize_t vwifi_control_write(struct file *file,
                                    size_t len,
                                    loff_t *pos)
 {
-    char command[320];
+    char *command;
     char **argv;
     int argc, err;
 
     if (!capable(CAP_NET_ADMIN))
         return -EPERM;
-    if (!len || len >= sizeof(command))
+    if (!len || len > 2 * IEEE80211_MAX_FRAME_LEN + 128)
         return -EINVAL;
-    if (copy_from_user(command, buf, len))
-        return -EFAULT;
-    if (memchr(command, 0, len))
+    command = memdup_user_nul(buf, len);
+    if (IS_ERR(command))
+        return PTR_ERR(command);
+    if (memchr(command, 0, len)) {
+        kfree(command);
         return -EINVAL;
-    command[len] = 0;
+    }
     argv = argv_split(GFP_KERNEL, command, &argc);
+    kfree(command);
     if (!argv)
         return -ENOMEM;
     mutex_lock(&vwifi_control_lock);
