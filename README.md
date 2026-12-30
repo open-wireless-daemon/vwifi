@@ -73,6 +73,11 @@ All features in the optional `features=` list on `add` are off by default.
 - `fw_roam` advertises firmware roaming on a station.
 - `psk_offload` runs the WPA2-PSK four-way handshake in the station driver
   using the PMK supplied by OWD. The AP verifies the handshake.
+- `1x_offload` runs the WPA2-Enterprise four-way handshake in the station
+  driver. OWD handles EAP and supplies the PMK after each authentication.
+  Use WPA-EAP with CCMP, PMF disabled and the default AP SME. With
+  `fw_roam`, the station repeats EAP at the new AP. It does not cache
+  enterprise PMKSAs or support FT-EAP.
 - `ap_mlme` lets hostapd exchange management frames with the station.
   For [over-the-air FT-PSK roaming](tests/ft.py), enable this on both APs
   and `fw_roam,psk_offload` on the client. Use CCMP with PMF disabled.

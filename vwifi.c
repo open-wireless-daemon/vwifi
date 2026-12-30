@@ -167,6 +167,14 @@ struct vwifi_ft_domain {
     u8 mdid[2], r0kh_len, r0kh[VWIFI_R0KH_MAX_LEN];
 };
 
+enum vwifi_1x_state {
+    VWIFI_1X_NONE,
+    VWIFI_1X_WAIT_PMK,
+    VWIFI_1X_WAIT_M1,
+    VWIFI_1X_WAIT_AP,
+    VWIFI_1X_AUTHORIZED,
+};
+
 /* The PMK and synchronous transforms belong to one connection. A roam
  * starts a fresh exchange, without carrying keys over to the next AP.
  */
@@ -179,6 +187,8 @@ struct vwifi_psk {
     u8 *resp_ie;
     size_t resp_ie_len;
     struct cfg80211_bss *bss;
+    enum vwifi_1x_state eap;
+    struct sk_buff *early_m1;
     bool roaming, had_link, transitioned;
     struct_group(exchange, u8 snonce[32], anonce[32]; u8 ptk[48];
                  u8 pmk_r1_name[WLAN_PMKID_LEN];
@@ -2192,6 +2202,32 @@ static bool vwifi_ap_tx(struct vwifi_vif *ap,
                         struct vwifi_vif *origin,
                         struct sk_buff *skb);
 static void vwifi_psk_rx(struct vwifi_vif *sta, struct sk_buff *skb);
+static void vwifi_set_pending_timeout(struct vwifi_vif *sta,
+                                      unsigned long delay);
+
+/* An 802.1X authenticator can send M1 right after EAP-Success, before
+ * userspace has had a chance to supply the new PMK. This applies to
+ * reauthentication too, when the old PMK still has a valid PTK.
+ */
+static bool vwifi_offload_eapol(struct vwifi_vif *sta, struct sk_buff *skb)
+{
+    struct vwifi_psk *psk = sta->psk;
+    const struct ethhdr *eth = (const void *) skb->data;
+    const u8 *eapol = skb->data + ETH_HLEN;
+
+    if (!psk->eap)
+        return true;
+    if (skb->len < ETH_HLEN + 4)
+        return false;
+    if (eapol[1] == 3) /* EAPOL-Key */
+        return true;
+    if (sta->sta_authorized && skb->len >= ETH_HLEN + 8 &&
+        ether_addr_equal(eth->h_source, sta->bssid) && eapol[1] == 0 &&
+        get_unaligned_be16(eapol + 2) == 4 && eapol[4] == 3 &&
+        get_unaligned_be16(eapol + 6) == 4)
+        psk->eap = VWIFI_1X_WAIT_PMK;
+    return false;
+}
 
 static void vwifi_rx(struct vwifi_vif *src,
                      struct vwifi_vif *dst,
@@ -2203,7 +2239,8 @@ static void vwifi_rx(struct vwifi_vif *src,
     dst->stats.rx_bytes += skb->len;
     dst->active_time = jiffies;
 
-    if (dst->psk && src == dst->ap && eth->h_proto == htons(ETH_P_PAE)) {
+    if (dst->psk && src == dst->ap && eth->h_proto == htons(ETH_P_PAE) &&
+        vwifi_offload_eapol(dst, skb)) {
         vwifi_psk_rx(dst, skb);
         consume_skb(skb);
         return;
@@ -2612,6 +2649,7 @@ static void vwifi_psk_free(struct vwifi_psk *psk)
         return;
     crypto_free_shash(psk->mic);
     crypto_free_shash(psk->prf);
+    kfree_skb(psk->early_m1);
     kfree(psk->resp_ie);
     kfree_sensitive(psk);
 }
@@ -2619,24 +2657,31 @@ static void vwifi_psk_free(struct vwifi_psk *psk)
 /* Allocate synchronous transforms in process context. The handshake itself
  * runs on the normal frame delivery path, under vif_list_lock.
  */
-static struct vwifi_psk *vwifi_psk_alloc(bool ft)
+static struct vwifi_psk *vwifi_psk_alloc(u32 akm)
 {
     struct vwifi_psk *psk;
+    bool ft = akm == WLAN_AKM_SUITE_FT_PSK;
     int err;
 
     psk = kzalloc(sizeof(*psk), GFP_KERNEL);
     if (!psk)
         return ERR_PTR(-ENOMEM);
-    psk->prf = crypto_alloc_shash(ft ? "hmac(sha256)" : "hmac(sha1)", 0, 0);
-    if (IS_ERR(psk->prf)) {
-        err = PTR_ERR(psk->prf);
-        psk->prf = NULL;
-        goto fail;
-    }
+    psk->akm = akm;
     psk->mic = crypto_alloc_shash(ft ? "cmac(aes)" : "hmac(sha1)", 0, 0);
     if (IS_ERR(psk->mic)) {
         err = PTR_ERR(psk->mic);
         psk->mic = NULL;
+        goto fail;
+    }
+    if (akm == WLAN_AKM_SUITE_8021X) {
+        /* SET_PMK supplies the keyed transform after EAP. */
+        psk->eap = VWIFI_1X_WAIT_PMK;
+        return psk;
+    }
+    psk->prf = crypto_alloc_shash(ft ? "hmac(sha256)" : "hmac(sha1)", 0, 0);
+    if (IS_ERR(psk->prf)) {
+        err = PTR_ERR(psk->prf);
+        psk->prf = NULL;
         goto fail;
     }
     return psk;
@@ -2661,13 +2706,23 @@ static struct vwifi_psk *vwifi_psk_new(
 {
     const struct cfg80211_crypto_settings *c = &sme->crypto;
     struct vwifi_psk *psk;
-    bool ft = c->n_akm_suites == 1 && c->akm_suites[0] == WLAN_AKM_SUITE_FT_PSK;
+    bool ft;
     int err;
 
-    if (!wiphy_ext_feature_isset(wiphy,
-                                 NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK) ||
-        c->wpa_versions != NL80211_WPA_VERSION_2 || c->n_akm_suites != 1 ||
-        (c->akm_suites[0] != WLAN_AKM_SUITE_PSK && !ft) ||
+    if (c->n_akm_suites != 1)
+        return ERR_PTR(-EOPNOTSUPP);
+    ft = c->akm_suites[0] == WLAN_AKM_SUITE_FT_PSK;
+    if (sme->want_1x) {
+        if (c->psk || c->akm_suites[0] != WLAN_AKM_SUITE_8021X ||
+            !wiphy_ext_feature_isset(wiphy,
+                                     NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_1X))
+            return ERR_PTR(-EOPNOTSUPP);
+    } else if (!wiphy_ext_feature_isset(
+                   wiphy, NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK) ||
+               (c->akm_suites[0] != WLAN_AKM_SUITE_PSK && !ft)) {
+        return ERR_PTR(-EOPNOTSUPP);
+    }
+    if (c->wpa_versions != NL80211_WPA_VERSION_2 ||
         (ft && (!(wiphy->flags & WIPHY_FLAG_SUPPORTS_FW_ROAM) ||
                 sme->prev_bssid || sme->auth_type == NL80211_AUTHTYPE_FT)) ||
         c->n_ciphers_pairwise != 1 ||
@@ -2679,10 +2734,9 @@ static struct vwifi_psk *vwifi_psk_new(
     if (!sme->ie_len || !cfg80211_find_elem(WLAN_EID_RSN, sme->ie, sme->ie_len))
         return ERR_PTR(-EINVAL);
 
-    psk = vwifi_psk_alloc(ft);
-    if (IS_ERR(psk))
+    psk = vwifi_psk_alloc(c->akm_suites[0]);
+    if (IS_ERR(psk) || sme->want_1x)
         return psk;
-    psk->akm = c->akm_suites[0];
     memcpy(psk->pmk, c->psk, sizeof(psk->pmk));
     if (ft)
         return psk;
@@ -3125,6 +3179,19 @@ static bool vwifi_psk_check_rsn(struct vwifi_vif *sta,
            vwifi_psk_has_ie(mde, data, len) && vwifi_psk_has_ie(fte, data, len);
 }
 
+static void vwifi_1x_authorized(struct vwifi_vif *sta)
+{
+    struct vwifi_psk *psk = sta->psk;
+
+    if (psk->eap != VWIFI_1X_WAIT_AP || !psk->installed || psk->waiting_m3 ||
+        !sta->ap_authorized)
+        return;
+    psk->eap = VWIFI_1X_AUTHORIZED;
+    cancel_delayed_work(&sta->pending_work);
+    sta->sta_authorized = true;
+    cfg80211_port_authorized(sta->ndev, sta->bssid, NULL, 0, GFP_ATOMIC);
+}
+
 static void vwifi_psk_rx(struct vwifi_vif *sta, struct sk_buff *skb)
 {
     struct vwifi_psk *psk = sta->psk;
@@ -3156,6 +3223,12 @@ static void vwifi_psk_rx(struct vwifi_vif *sta, struct sk_buff *skb)
     if (info == m1 || (psk->installed && info == (m1 | VWIFI_KEY_SECURE))) {
         if (ntohs(key->key_len) != WLAN_KEY_LEN_CCMP)
             return;
+        if (psk->eap == VWIFI_1X_WAIT_PMK) {
+            kfree_skb(psk->early_m1);
+            skb_dst_drop(skb);
+            psk->early_m1 = skb_get(skb);
+            return;
+        }
         get_random_bytes(psk->snonce, sizeof(psk->snonce));
         memcpy(psk->anonce, key->nonce, sizeof(psk->anonce));
         psk->started = false;
@@ -3163,6 +3236,11 @@ static void vwifi_psk_rx(struct vwifi_vif *sta, struct sk_buff *skb)
             crypto_shash_setkey(psk->mic, psk->ptk, 16))
             return;
         psk->started = psk->waiting_m3 = true;
+        if (psk->eap == VWIFI_1X_WAIT_M1) {
+            psk->eap = VWIFI_1X_WAIT_AP;
+            if (sta->sta_authorized)
+                vwifi_set_pending_timeout(sta, msecs_to_jiffies(5000));
+        }
         psk->replay = replay;
         vwifi_psk_reply(sta, key->version, info & ~VWIFI_KEY_ACK, true);
         return;
@@ -3205,6 +3283,9 @@ static void vwifi_psk_rx(struct vwifi_vif *sta, struct sk_buff *skb)
     vwifi_psk_reply(sta, key->version,
                     ver | VWIFI_KEY_SECURE | (info & VWIFI_KEY_PAIRWISE),
                     false);
+    /* Reauthentication may leave the AP's controlled port open. */
+    if (pairwise && psk->eap)
+        vwifi_1x_authorized(sta);
 out:
     memzero_explicit(key->data, len);
 }
@@ -3569,7 +3650,7 @@ static void vwifi_disconnect_sta(struct vwifi_vif *sta, u16 reason, bool local)
         sta->last_leave = jiffies;
     }
     vwifi_unlink_sta(sta, local);
-    if (psk && psk->bss) {
+    if (psk && (psk->bss || psk->eap)) {
         cancel_delayed_work(&sta->pending_work);
         cfg80211_put_bss(sta->wdev.wiphy, psk->bss);
     }
@@ -3738,7 +3819,7 @@ static void vwifi_begin_pending(struct vwifi_vif *sta,
     vwifi_set_pending_timeout(sta, timeout);
 }
 
-/* Offload makes a successful CONNECT or ROAM the end of the handshake.
+/* PSK offload makes a successful CONNECT or ROAM the end of the handshake.
  * Keep the BSS reference until the authenticator accepts message 4.
  */
 static void vwifi_psk_begin(struct vwifi_vif *sta,
@@ -3754,6 +3835,91 @@ static void vwifi_psk_begin(struct vwifi_vif *sta,
     sta->sta_authorized = sta->ap_authorized = false;
     sta->sme_state = SME_CONNECTING;
     vwifi_set_pending_timeout(sta, delay + msecs_to_jiffies(5000));
+}
+
+static void vwifi_1x_clear_pmk(struct vwifi_psk *psk)
+{
+    crypto_free_shash(psk->prf);
+    psk->prf = NULL;
+    kfree_skb(psk->early_m1);
+    psk->early_m1 = NULL;
+    psk->eap = VWIFI_1X_WAIT_PMK;
+}
+
+/* For 802.1X, report the association first so userspace can run EAP.
+ * Never use the previous authenticator's PMK at a roam target.
+ */
+static void vwifi_1x_begin(struct vwifi_vif *sta, unsigned long delay)
+{
+    struct vwifi_psk *psk = sta->psk;
+
+    vwifi_1x_clear_pmk(psk);
+    memzero_explicit(&psk->exchange, sizeof(psk->exchange));
+    sta->sta_authorized = sta->ap_authorized = false;
+    vwifi_set_pending_timeout(sta, delay + msecs_to_jiffies(30000));
+}
+
+static int vwifi_set_pmk(struct wiphy *wiphy,
+                         struct net_device *dev,
+                         const struct cfg80211_pmk_conf *conf)
+{
+    struct vwifi_vif *sta = ndev_get_vwifi_vif(dev);
+    struct vwifi_psk *psk;
+    struct crypto_shash *prf;
+    int err;
+
+    if (conf->pmk_len != WLAN_PMK_LEN || conf->pmk_r0_name)
+        return -EOPNOTSUPP;
+    prf = crypto_alloc_shash("hmac(sha1)", 0, 0);
+    if (IS_ERR(prf))
+        return PTR_ERR(prf);
+    err = crypto_shash_setkey(prf, conf->pmk, conf->pmk_len);
+    if (err)
+        goto free;
+
+    spin_lock_bh(&vif_list_lock);
+    psk = sta->psk;
+    if (!sta->ap || !psk || !psk->eap ||
+        !ether_addr_equal(sta->bssid, conf->aa)) {
+        err = -ENOTCONN;
+        goto out;
+    }
+    swap(psk->prf, prf);
+    psk->eap = VWIFI_1X_WAIT_M1;
+    /* An AP may renew EAP alone. On an established link wait for M1
+     * before timing out the new four-way handshake.
+     */
+    if (!sta->sta_authorized)
+        vwifi_set_pending_timeout(sta, msecs_to_jiffies(5000));
+    if (psk->early_m1) {
+        vwifi_psk_rx(sta, psk->early_m1);
+        consume_skb(psk->early_m1);
+        psk->early_m1 = NULL;
+    }
+out:
+    spin_unlock_bh(&vif_list_lock);
+free:
+    crypto_free_shash(prf);
+    return err;
+}
+
+static int vwifi_del_pmk(struct wiphy *wiphy,
+                         struct net_device *dev,
+                         const u8 *aa)
+{
+    struct vwifi_vif *sta = ndev_get_vwifi_vif(dev);
+    struct vwifi_psk *psk;
+    int err = -ENOENT;
+
+    spin_lock_bh(&vif_list_lock);
+    psk = sta->psk;
+    if (sta->ap && psk && psk->eap && psk->prf &&
+        ether_addr_equal(sta->bssid, aa)) {
+        vwifi_1x_clear_pmk(psk);
+        err = 0;
+    }
+    spin_unlock_bh(&vif_list_lock);
+    return err;
 }
 
 /* Until both the station and target accept reassociation, ordinary data
@@ -3933,6 +4099,10 @@ static void vwifi_psk_authorized(struct vwifi_vif *sta)
     struct vwifi_psk *psk = sta->psk;
     struct vwifi_beacon *bcn = &sta->ap->beacon;
 
+    if (psk->eap) {
+        vwifi_1x_authorized(sta);
+        return;
+    }
     if (!psk->bss || !psk->installed || psk->waiting_m3)
         return;
     /* The target can complete a channel switch while hostapd is
@@ -3972,7 +4142,9 @@ static void vwifi_associate(struct vwifi_vif *sta,
                             size_t resp_ie_len)
 {
     vwifi_link_sta(sta, ap);
-    if (sta->psk) {
+    if (sta->psk && sta->psk->eap) {
+        vwifi_1x_begin(sta, 0);
+    } else if (sta->psk) {
         vwifi_psk_begin(sta, bss, false, 0);
         vwifi_new_sta(sta);
         return;
@@ -4053,9 +4225,14 @@ static void vwifi_pending_timeout(struct work_struct *work)
                                  NULL, 0);
         else
             vwifi_fail_connect(sta, -1);
-    } else if (sta->psk && sta->psk->bss &&
-               time_after_eq(jiffies, sta->pending_due)) {
-        vwifi_disconnect_sta(sta, WLAN_REASON_4WAY_HANDSHAKE_TIMEOUT, false);
+    } else if (sta->psk && time_after_eq(jiffies, sta->pending_due)) {
+        if (sta->psk->bss ||
+            (sta->psk->eap == VWIFI_1X_WAIT_M1 && !sta->sta_authorized) ||
+            sta->psk->eap == VWIFI_1X_WAIT_AP)
+            vwifi_disconnect_sta(sta, WLAN_REASON_4WAY_HANDSHAKE_TIMEOUT,
+                                 false);
+        else if (sta->psk->eap == VWIFI_1X_WAIT_PMK && !sta->sta_authorized)
+            vwifi_disconnect_sta(sta, WLAN_REASON_IEEE8021X_FAILED, false);
     }
     spin_unlock_bh(&vif_list_lock);
 }
@@ -4303,7 +4480,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
 
     if (!ie && sme->ie_len)
         return -ENOMEM;
-    if (sme->crypto.psk) {
+    if (sme->crypto.psk || sme->want_1x) {
         psk = vwifi_psk_new(sta->wdev.wiphy, sme);
         if (IS_ERR(psk)) {
             kfree(ie);
@@ -4342,7 +4519,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         goto out;
     }
     ap_mlme = !(ap->wdev.wiphy->flags & WIPHY_FLAG_HAVE_AP_SME);
-    if (ap_mlme && (!psk || reassoc)) {
+    if (ap_mlme && (!psk || psk->eap || reassoc)) {
         err = -EOPNOTSUPP;
         goto out;
     }
@@ -4510,7 +4687,6 @@ static int vwifi_roam(struct vwifi_vif *sta,
         }
         sta->ft->psk = *next;
         *next = NULL;
-        sta->ft->psk->akm = sta->psk->akm;
         memcpy(sta->ft->psk->pmk, sta->psk->pmk, sizeof(sta->psk->pmk));
         vwifi_begin_pending(sta, ap, bss, msecs_to_jiffies(3000));
         err = vwifi_ft_tx(sta, NULL, 0);
@@ -4531,9 +4707,11 @@ static int vwifi_roam(struct vwifi_vif *sta,
 
     vwifi_unlink_sta(sta, true);
     vwifi_link_sta(sta, ap);
-    if (sta->psk) {
+    if (sta->psk && !sta->psk->eap) {
         vwifi_psk_begin(sta, bss, true, msecs_to_jiffies(max(0, delay_ms)));
     } else {
+        if (sta->psk)
+            vwifi_1x_begin(sta, msecs_to_jiffies(max(0, delay_ms)));
         vwifi_roamed(sta, bss);
         vwifi_check_cqm(sta);
     }
@@ -5688,7 +5866,7 @@ static int vwifi_change_station(struct wiphy *wiphy,
         if (sta &&
             (params->sta_flags_mask & BIT(NL80211_STA_FLAG_AUTHORIZED))) {
             if (sta == vif) {
-                if (!sta->psk || !sta->psk->bss)
+                if (!sta->psk || (!sta->psk->bss && !sta->psk->eap))
                     sta->sta_authorized = authorized;
             } else {
                 sta->ap_authorized = authorized;
@@ -5977,6 +6155,8 @@ static struct cfg80211_ops vwifi_cfg_ops = {
     .external_auth = vwifi_external_auth,
     .set_pmksa = vwifi_set_pmksa,
     .del_pmksa = vwifi_del_pmksa,
+    .set_pmk = vwifi_set_pmk,
+    .del_pmk = vwifi_del_pmk,
     .get_station = vwifi_get_station,
     .dump_station = vwifi_dump_station,
     .start_ap = vwifi_start_ap,
@@ -6212,6 +6392,9 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
         else if (!strcmp(name, "psk_offload"))
             wiphy_ext_feature_set(wiphy,
                                   NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
+        else if (!strcmp(name, "1x_offload"))
+            wiphy_ext_feature_set(wiphy,
+                                  NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_1X);
         else if (!strcmp(name, "ap_mlme")) {
             wiphy->flags &= ~WIPHY_FLAG_HAVE_AP_SME;
             wiphy->flags |= WIPHY_FLAG_REPORTS_OBSS;
@@ -7641,7 +7824,7 @@ static int vwifi_control(struct net *net, int argc, char **argv)
              * may replace its interface while we allocate transforms.
              */
             spin_unlock_bh(&vif_list_lock);
-            next = vwifi_psk_alloc(true);
+            next = vwifi_psk_alloc(WLAN_AKM_SUITE_FT_PSK);
             if (IS_ERR(next))
                 return PTR_ERR(next);
             spin_lock_bh(&vif_list_lock);
