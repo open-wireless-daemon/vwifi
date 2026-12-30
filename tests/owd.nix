@@ -13,7 +13,7 @@ let
     name = "vwifi-${kernel.version}";
     src = lib.fileset.toSource {
       root = ../.;
-      fileset = lib.fileset.unions [ ../Makefile ../vwifi.c ];
+      fileset = lib.fileset.unions [ ../Makefile ../vwifi.c ../sae/protocol.h ];
     };
     nativeBuildInputs = kernel.moduleBuildDependencies;
     dontPatchELF = true;
@@ -27,6 +27,20 @@ let
   peers = import (ci + "/peers.nix") {
     inherit pkgs;
     hostapdConfig = builtins.path { path = "${owdSrc}/doc/hostapd.config"; };
+  };
+  firmware = pkgs.stdenv.mkDerivation {
+    name = "vwifi-sae";
+    src = lib.fileset.toSource {
+      root = ../sae;
+      fileset = lib.fileset.unions [
+        ../sae/Makefile ../sae/firmware.c ../sae/protocol.h
+      ];
+    };
+    buildInputs = [ pkgs.openssl ];
+    makeFlags = [ "HOSTAP=${peers.src}" ];
+    installPhase = ''
+      install -Dm755 vwifi-sae "$out/bin/vwifi-sae"
+    '';
   };
   run = reconnect: pkgs.testers.runNixOSTest {
     name = "vwifi-owd-${series}" + lib.optionalString reconnect "-reconnect";
@@ -54,7 +68,7 @@ let
         qemu.networkingOptions = lib.mkForce [ "-nic none" ];
         vlans = lib.mkForce [];
       };
-      environment.systemPackages = [ owd peers pkgs.iw pkgs.dnsmasq ];
+      environment.systemPackages = [ owd peers firmware pkgs.iw pkgs.dnsmasq ];
       environment.etc."p2p-python".source = pkgs.writeShellScript "p2p-python" ''
         export PYTHONPATH=${pkgs.python312Packages.dbus-python}/${pkgs.python312.sitePackages}
         exec ${pkgs.python312}/bin/python3 "$@"
@@ -106,7 +120,7 @@ let
   test = run false;
 in {
   reconnect = run true;
-  inherit module owd;
+  inherit module owd firmware;
   inherit test;
   inherit (test) driver;
 }

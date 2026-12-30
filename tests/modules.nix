@@ -50,7 +50,7 @@ pkgs.stdenv.mkDerivation {
   name = "vwifi-${kernel.version}-${cc}";
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [ ../Makefile ../vwifi.c ];
+    fileset = lib.fileset.unions [ ../Makefile ../vwifi.c ../sae/protocol.h ];
   };
   nativeBuildInputs = tools;
   hardeningDisable = [ "all" ];

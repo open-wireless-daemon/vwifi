@@ -78,6 +78,10 @@ All features in the optional `features=` list on `add` are off by default.
   Use WPA-EAP with CCMP, PMF disabled and the default AP SME. With
   `fw_roam`, the station repeats EAP at the new AP. It does not cache
   enterprise PMKSAs or support FT-EAP.
+- `sae_offload` runs SAE and the WPA3-Personal four-way handshake in
+  the station using the [SAE helper](#sae-helper). Use group 19, CCMP,
+  required PMF and the default AP SME. The station caches one PMKSA
+  and repeats SAE on a firmware roam.
 - `ap_mlme` lets hostapd exchange management frames with the station.
   For [over-the-air FT-PSK roaming](tests/ft.py), enable this on both APs
   and `fw_roam,psk_offload` on the client. Use CCMP with PMF disabled.
@@ -86,6 +90,27 @@ All features in the optional `features=` list on `add` are off by default.
 
 See the [radio options](tests/README.md#commands) for disabling individual
 interface types and ciphers, and for the supported FT configuration.
+
+## SAE helper
+
+The VM builds and runs `vwifi-sae` for the SAE offload test. To run it
+manually, install the OpenSSL development headers and point `HOSTAP` at
+the root of a hostap checkout. The VM uses revision
+`4c3c58ba96d2f7984e236d0bb25a08d3464e4243`.
+
+```sh
+make -C sae HOSTAP=/path/to/hostap
+./sae/vwifi-sae
+```
+
+Run the helper as root in the namespace that created the radios, after
+loading the module and before connecting. Stop it before unloading the
+module. Use only test credentials. The helper reads the SAE password
+from `/sys/kernel/debug/vwifi/sae`, uses hostap's SAE implementation to
+generate and check Commit and Confirm messages, and returns the PMK and
+PMKID. The driver exchanges the frames with the AP and runs the four-way
+handshake. Without a helper, a fresh SAE exchange times out after five
+seconds.
 
 ## Manual test prerequisites
 

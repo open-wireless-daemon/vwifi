@@ -31,3 +31,4 @@ scan_result.log
 scan_bssid.log
 connected.log
 rssi.txt
+/sae/vwifi-sae

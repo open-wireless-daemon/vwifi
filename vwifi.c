@@ -36,6 +36,8 @@
 #include <linux/netlink.h>
 #include <net/sock.h>
 
+#include "sae/protocol.h"
+
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("National Cheng Kung University, Taiwan");
 MODULE_DESCRIPTION("virtual cfg80211 driver");
@@ -94,6 +96,7 @@ static const struct {
  * lifetime, including when a wiphy moves to a different namespace.
  */
 struct vwifi_group {
+    wait_queue_head_t sae_wait;
     struct list_head mgmt;
     struct list_head ap_list;
     struct list_head ibss_list;
@@ -157,6 +160,36 @@ struct vwifi_pmkid {
     u8 id[WLAN_PMKID_LEN];
 };
 
+/* Include both addresses, SSID, password and PWE method in the lookup,
+ * even if the BSSID hasn't changed. Keep a digest of the request so
+ * the cache does not retain the password after disconnect.
+ */
+struct vwifi_sae_cache {
+    u8 binding[SHA256_DIGEST_SIZE];
+    u8 bssid[ETH_ALEN], ssid_len, ssid[IEEE80211_MAX_SSID_LEN];
+    u8 pmk[WLAN_PMK_LEN], pmkid[WLAN_PMKID_LEN];
+    unsigned long expires;
+};
+
+struct vwifi_sae {
+    struct vwifi_sae_request request;
+    u8 binding[SHA256_DIGEST_SIZE];
+    u8 pmkid[WLAN_PMKID_LEN];
+    u8 pwe;
+    size_t ie_len;
+    u8 ies[];
+};
+
+/* A descriptor belongs to at most one authentication. Detach both ends
+ * under vif_list_lock on disconnect, timeout, completion or close.
+ */
+struct vwifi_sae_file {
+    struct net *net;
+    struct vwifi_vif *sta;
+    bool claimed;
+    struct sk_buff_head rx;
+};
+
 #define VWIFI_R0KH_MAX_LEN 48
 
 /* The initial BSS establishes these values for the mobility domain.
@@ -180,6 +213,7 @@ enum vwifi_1x_state {
  */
 struct vwifi_psk {
     struct crypto_shash *prf, *mic;
+    struct vwifi_sae *sae;
     struct vwifi_ft_domain domain;
     u8 r1kh[ETH_ALEN];
     u8 pmk[WLAN_PMK_LEN];
@@ -318,6 +352,8 @@ struct vwifi_vif {
             bool pending_reassoc;
             bool pending_had_link;
             enum vwifi_sae_state sae_state;
+            struct vwifi_sae_file *firmware;
+            struct vwifi_sae_cache cache;
 
             /* For quickly finding the AP */
             struct vwifi_vif *ap;
@@ -1494,6 +1530,10 @@ static void vwifi_rx_disconnect(struct vwifi_vif *sta,
                          false);
 }
 
+static void vwifi_sae_rx(struct vwifi_vif *sta,
+                         const struct ieee80211_mgmt *hdr,
+                         size_t len);
+
 static void vwifi_mgmt_rx(struct vwifi_vif *src,
                           struct vwifi_mgmt *dst,
                           struct ieee80211_channel *chan,
@@ -1523,6 +1563,11 @@ static void vwifi_mgmt_rx(struct vwifi_vif *src,
                                    : vwifi_signal(dst->vif, src);
     if (dst->scan && !multicast && stype == IEEE80211_STYPE_PROBE_RESP)
         vwifi_probe_response(dst->wdev->wiphy, chan, dbm, hdr, len);
+    if (!multicast && stype == IEEE80211_STYPE_AUTH && src &&
+        dst->vif->pending_ap == src && dst->vif->psk && dst->vif->psk->sae) {
+        vwifi_sae_rx(dst->vif, hdr, len);
+        return;
+    }
     if (!multicast && dst->vif->ft && dst->vif->pending_ap == src &&
         (stype == IEEE80211_STYPE_AUTH || stype == IEEE80211_STYPE_ASSOC_RESP ||
          stype == IEEE80211_STYPE_REASSOC_RESP)) {
@@ -2187,6 +2232,7 @@ static int vwifi_ndo_stop(struct net_device *dev)
         vwifi_fail_connect(vif, WLAN_STATUS_UNSPECIFIED_FAILURE);
     if (vif->psk && vif->ap)
         vwifi_disconnect_sta(vif, WLAN_REASON_DEAUTH_LEAVING, true);
+    memzero_explicit(&vif->cache, sizeof(vif->cache));
     vwifi_flush_frames(vif);
     spin_unlock_bh(&vif_list_lock);
     return 0;
@@ -2651,6 +2697,7 @@ static void vwifi_psk_free(struct vwifi_psk *psk)
     crypto_free_shash(psk->prf);
     kfree_skb(psk->early_m1);
     kfree(psk->resp_ie);
+    kfree_sensitive(psk->sae);
     kfree_sensitive(psk);
 }
 
@@ -2660,14 +2707,14 @@ static void vwifi_psk_free(struct vwifi_psk *psk)
 static struct vwifi_psk *vwifi_psk_alloc(u32 akm)
 {
     struct vwifi_psk *psk;
-    bool ft = akm == WLAN_AKM_SUITE_FT_PSK;
+    bool sha256 = akm == WLAN_AKM_SUITE_FT_PSK || akm == WLAN_AKM_SUITE_SAE;
     int err;
 
     psk = kzalloc(sizeof(*psk), GFP_KERNEL);
     if (!psk)
         return ERR_PTR(-ENOMEM);
     psk->akm = akm;
-    psk->mic = crypto_alloc_shash(ft ? "cmac(aes)" : "hmac(sha1)", 0, 0);
+    psk->mic = crypto_alloc_shash(sha256 ? "cmac(aes)" : "hmac(sha1)", 0, 0);
     if (IS_ERR(psk->mic)) {
         err = PTR_ERR(psk->mic);
         psk->mic = NULL;
@@ -2678,7 +2725,7 @@ static struct vwifi_psk *vwifi_psk_alloc(u32 akm)
         psk->eap = VWIFI_1X_WAIT_PMK;
         return psk;
     }
-    psk->prf = crypto_alloc_shash(ft ? "hmac(sha256)" : "hmac(sha1)", 0, 0);
+    psk->prf = crypto_alloc_shash(sha256 ? "hmac(sha256)" : "hmac(sha1)", 0, 0);
     if (IS_ERR(psk->prf)) {
         err = PTR_ERR(psk->prf);
         psk->prf = NULL;
@@ -2706,13 +2753,21 @@ static struct vwifi_psk *vwifi_psk_new(
 {
     const struct cfg80211_crypto_settings *c = &sme->crypto;
     struct vwifi_psk *psk;
-    bool ft;
+    bool ft, sae = !!c->sae_pwd;
     int err;
 
     if (c->n_akm_suites != 1)
         return ERR_PTR(-EOPNOTSUPP);
     ft = c->akm_suites[0] == WLAN_AKM_SUITE_FT_PSK;
-    if (sme->want_1x) {
+    if (sae) {
+        if (!wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD) ||
+            c->psk || sme->want_1x || !c->sae_pwd_len ||
+            c->sae_pwd_len > sizeof(psk->sae->request.password) ||
+            c->akm_suites[0] != WLAN_AKM_SUITE_SAE ||
+            sme->mfp != NL80211_MFP_REQUIRED ||
+            sme->auth_type != NL80211_AUTHTYPE_SAE)
+            return ERR_PTR(-EOPNOTSUPP);
+    } else if (sme->want_1x) {
         if (c->psk || c->akm_suites[0] != WLAN_AKM_SUITE_8021X ||
             !wiphy_ext_feature_isset(wiphy,
                                      NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_1X))
@@ -2722,14 +2777,15 @@ static struct vwifi_psk *vwifi_psk_new(
                (c->akm_suites[0] != WLAN_AKM_SUITE_PSK && !ft)) {
         return ERR_PTR(-EOPNOTSUPP);
     }
-    if (c->wpa_versions != NL80211_WPA_VERSION_2 ||
+    if (c->wpa_versions !=
+            (sae ? NL80211_WPA_VERSION_3 : NL80211_WPA_VERSION_2) ||
         (ft && (!(wiphy->flags & WIPHY_FLAG_SUPPORTS_FW_ROAM) ||
                 sme->prev_bssid || sme->auth_type == NL80211_AUTHTYPE_FT)) ||
         c->n_ciphers_pairwise != 1 ||
         c->ciphers_pairwise[0] != WLAN_CIPHER_SUITE_CCMP ||
         c->cipher_group != WLAN_CIPHER_SUITE_CCMP ||
-        sme->mfp == NL80211_MFP_REQUIRED ||
-        sme->auth_type == NL80211_AUTHTYPE_SAE)
+        (!sae && (sme->mfp == NL80211_MFP_REQUIRED ||
+                  sme->auth_type == NL80211_AUTHTYPE_SAE)))
         return ERR_PTR(-EOPNOTSUPP);
     if (!sme->ie_len || !cfg80211_find_elem(WLAN_EID_RSN, sme->ie, sme->ie_len))
         return ERR_PTR(-EINVAL);
@@ -2737,6 +2793,24 @@ static struct vwifi_psk *vwifi_psk_new(
     psk = vwifi_psk_alloc(c->akm_suites[0]);
     if (IS_ERR(psk) || sme->want_1x)
         return psk;
+    if (sae) {
+        struct vwifi_sae *auth =
+            kzalloc(struct_size(auth, ies, sme->ie_len), GFP_KERNEL);
+
+        if (!auth) {
+            vwifi_psk_free(psk);
+            return ERR_PTR(-ENOMEM);
+        }
+        auth->pwe = c->sae_pwe;
+        auth->request.password_len = c->sae_pwd_len;
+        memcpy(auth->request.password, c->sae_pwd, c->sae_pwd_len);
+        auth->request.ssid_len = sme->ssid_len;
+        memcpy(auth->request.ssid, sme->ssid, sme->ssid_len);
+        memcpy(auth->ies, sme->ie, sme->ie_len);
+        auth->ie_len = sme->ie_len;
+        psk->sae = auth;
+        return psk;
+    }
     memcpy(psk->pmk, c->psk, sizeof(psk->pmk));
     if (ft)
         return psk;
@@ -2770,27 +2844,29 @@ enum vwifi_key_info {
     VWIFI_KEY_ENCRYPTED = BIT(12),
 };
 
+#define VWIFI_PTK_LABEL "Pairwise key expansion"
 #define VWIFI_FT_FIXED_LEN (2 + 16 + 2 * 32) /* MIC control, MIC and nonces */
 #define VWIFI_FT_CONTEXT_LEN \
     (1 + IEEE80211_MAX_SSID_LEN + 2 + 1 + VWIFI_R0KH_MAX_LEN + ETH_ALEN)
 
-/* IEEE 802.11 FT-PSK uses the SHA-256 KDF with a little-endian
+/* IEEE 802.11 FT-PSK and SAE use the SHA-256 KDF with a little-endian
  * counter and output length, both in the HMAC input.
  */
-static int vwifi_ft_kdf(struct crypto_shash *prf,
-                        const u8 *key,
-                        const char *label,
-                        const u8 *context,
-                        size_t len,
-                        u8 *out,
-                        size_t out_len)
+static int vwifi_sha256_kdf(struct crypto_shash *prf,
+                            const u8 *key,
+                            const char *label,
+                            const u8 *context,
+                            size_t len,
+                            u8 *out,
+                            size_t out_len)
 {
-    u8 input[2 + 6 + VWIFI_FT_CONTEXT_LEN + 2], digest[SHA256_DIGEST_SIZE];
+    u8 input[2 + sizeof(VWIFI_PTK_LABEL) - 1 + VWIFI_FT_CONTEXT_LEN + 2];
+    u8 digest[SHA256_DIGEST_SIZE];
     size_t label_len = strlen(label), n;
     u16 counter = 1;
     int err;
 
-    if (label_len > 6 || len > VWIFI_FT_CONTEXT_LEN)
+    if (label_len >= sizeof(VWIFI_PTK_LABEL) || len > VWIFI_FT_CONTEXT_LEN)
         return -EINVAL;
 
     err = crypto_shash_setkey(prf, key, SHA256_DIGEST_SIZE);
@@ -2842,8 +2918,8 @@ static int vwifi_ft_derive_ptk(struct vwifi_psk *psk,
     memcpy(pos + ETH_ALEN, addr, ETH_ALEN);
     sha256(context, 6 + WLAN_PMKID_LEN + 2 * ETH_ALEN, name);
     memcpy(psk->pmk_r1_name, name, WLAN_PMKID_LEN);
-    err = vwifi_ft_kdf(psk->prf, psk->domain.pmk_r0, "FT-R1", pos, 2 * ETH_ALEN,
-                       r1, sizeof(r1));
+    err = vwifi_sha256_kdf(psk->prf, psk->domain.pmk_r0, "FT-R1", pos,
+                           2 * ETH_ALEN, r1, sizeof(r1));
     if (err)
         goto done;
 
@@ -2851,8 +2927,8 @@ static int vwifi_ft_derive_ptk(struct vwifi_psk *psk,
     memcpy(context + 32, psk->anonce, 32);
     memcpy(context + 64, bssid, ETH_ALEN);
     memcpy(context + 64 + ETH_ALEN, addr, ETH_ALEN);
-    err = vwifi_ft_kdf(psk->prf, r1, "FT-PTK", context, 64 + 2 * ETH_ALEN,
-                       psk->ptk, sizeof(psk->ptk));
+    err = vwifi_sha256_kdf(psk->prf, r1, "FT-PTK", context, 64 + 2 * ETH_ALEN,
+                           psk->ptk, sizeof(psk->ptk));
 done:
     memzero_explicit(r1, sizeof(r1));
     memzero_explicit(context, sizeof(context));
@@ -2928,8 +3004,8 @@ static int vwifi_ft_derive(struct vwifi_vif *sta)
     pos += r0kh->datalen;
     memcpy(pos, addr, ETH_ALEN);
     pos += ETH_ALEN;
-    err = vwifi_ft_kdf(psk->prf, psk->pmk, "FT-R0", context, pos - context, r0,
-                       sizeof(r0));
+    err = vwifi_sha256_kdf(psk->prf, psk->pmk, "FT-R0", context, pos - context,
+                           r0, sizeof(r0));
     if (err)
         goto done;
 
@@ -2950,13 +3026,13 @@ done:
     return err;
 }
 
-/* The RSNE in each EAPOL-Key frame includes PMKR1Name. Copy the sender's
- * RSNE through RSN capabilities and preserve any management cipher.
+/* Insert one PMKID (PMKR1Name for FT) after the RSN capabilities and
+ * preserve any management cipher.
  */
-static int vwifi_ft_rsne(const struct element *rsn,
-                         const u8 *name,
-                         u8 *data,
-                         size_t max_len)
+static int vwifi_rsne_pmkid(const struct element *rsn,
+                            const u8 *name,
+                            u8 *data,
+                            size_t max_len)
 {
     unsigned int i, pos = 6, caps, tail, total;
 
@@ -3002,7 +3078,7 @@ static void vwifi_psk_sort(u8 *out, const u8 *a, const u8 *b, size_t len)
 static int vwifi_psk_derive(struct vwifi_vif *sta)
 {
     struct vwifi_psk *psk = sta->psk;
-    static const char label[] = "Pairwise key expansion";
+    static const char label[] = VWIFI_PTK_LABEL;
     u8 input[sizeof(label) + 2 * ETH_ALEN + 64 + 1];
     u8 digest[SHA1_DIGEST_SIZE];
     size_t offset;
@@ -3017,6 +3093,10 @@ static int vwifi_psk_derive(struct vwifi_vif *sta)
                    ETH_ALEN);
     vwifi_psk_sort(input + sizeof(label) + 2 * ETH_ALEN, psk->anonce,
                    psk->snonce, 32);
+    if (psk->sae)
+        return vwifi_sha256_kdf(psk->prf, psk->pmk, label,
+                                input + sizeof(label), 2 * ETH_ALEN + 64,
+                                psk->ptk, sizeof(psk->ptk));
     for (offset = 0; offset < sizeof(psk->ptk); offset += sizeof(digest)) {
         input[sizeof(input) - 1] = offset / sizeof(digest);
         err = crypto_shash_tfm_digest(psk->prf, input, sizeof(input), digest);
@@ -3090,8 +3170,18 @@ static int vwifi_psk_m2(struct vwifi_vif *sta, u8 *data)
 
     rsn = cfg80211_find_elem(WLAN_EID_RSN, sta->assoc_ie, sta->assoc_ie_len);
     if (sta->psk->akm != WLAN_AKM_SUITE_FT_PSK) {
-        memcpy(data, rsn, 2 + rsn->datalen);
-        return 2 + rsn->datalen;
+        len = 2 + rsn->datalen;
+        memcpy(data, rsn, len);
+        if (sta->psk->sae) {
+            const struct element *ext = cfg80211_find_elem(
+                WLAN_EID_RSNX, sta->assoc_ie, sta->assoc_ie_len);
+
+            if (ext) {
+                memcpy(data + len, ext, 2 + ext->datalen);
+                len += 2 + ext->datalen;
+            }
+        }
+        return len;
     }
 
     /* The reassociation request already contains the target's PMKR1Name. */
@@ -3099,7 +3189,8 @@ static int vwifi_psk_m2(struct vwifi_vif *sta, u8 *data)
         len = 2 + rsn->datalen;
         memcpy(data, rsn, len);
     } else {
-        len = vwifi_ft_rsne(rsn, sta->psk->pmk_r1_name, data, VWIFI_M2_MAX_LEN);
+        len = vwifi_rsne_pmkid(rsn, sta->psk->pmk_r1_name, data,
+                               VWIFI_M2_MAX_LEN);
         if (len < 0)
             return len;
     }
@@ -3168,11 +3259,15 @@ static bool vwifi_psk_check_rsn(struct vwifi_vif *sta,
     u8 expected[2 + U8_MAX];
 
     rsn = cfg80211_find_elem(WLAN_EID_RSN, bcn->ies, bcn->len);
+    if (sta->psk->sae && sta->psk->sae->request.h2e &&
+        !vwifi_psk_has_ie(cfg80211_find_elem(WLAN_EID_RSNX, bcn->ies, bcn->len),
+                          data, len))
+        return false;
     if (sta->psk->akm != WLAN_AKM_SUITE_FT_PSK)
         return vwifi_psk_has_ie(rsn, data, len);
 
-    if (vwifi_ft_rsne(rsn, sta->psk->pmk_r1_name, expected, sizeof(expected)) <
-        0)
+    if (vwifi_rsne_pmkid(rsn, sta->psk->pmk_r1_name, expected,
+                         sizeof(expected)) < 0)
         return false;
     mde = cfg80211_find_elem(WLAN_EID_MOBILITY_DOMAIN, sta->assoc_ie,
                              sta->assoc_ie_len);
@@ -3200,8 +3295,10 @@ static void vwifi_psk_rx(struct vwifi_vif *sta, struct sk_buff *skb)
     struct vwifi_eapol_key *key = (void *) (skb->data + ETH_HLEN);
     const struct ethhdr *eth = (const void *) skb->data;
     const struct element *gtk;
-    u16 info, ver = psk->akm == WLAN_AKM_SUITE_FT_PSK ? VWIFI_KEY_CMAC
-                                                      : VWIFI_KEY_SHA1;
+    /* SAE uses AKM-defined descriptor version zero with AES-CMAC. */
+    u16 info, ver = psk->sae                            ? 0
+                    : psk->akm == WLAN_AKM_SUITE_FT_PSK ? VWIFI_KEY_CMAC
+                                                        : VWIFI_KEY_SHA1;
     u16 m1 = ver | VWIFI_KEY_PAIRWISE | VWIFI_KEY_ACK;
     u16 group = ver | VWIFI_KEY_ACK | VWIFI_KEY_MIC | VWIFI_KEY_SECURE |
                 VWIFI_KEY_ENCRYPTED;
@@ -3373,9 +3470,9 @@ static int vwifi_ft_request(struct vwifi_vif *sta,
     /* Keep the station's RSN capabilities but replace any previous PMKID. */
     memcpy(base, rsn, min_t(size_t, sizeof(base), 2 + rsn->datalen));
     base[1] = min_t(u8, rsn->datalen, 20);
-    len = vwifi_ft_rsne((const struct element *) base,
-                        reassoc ? psk->pmk_r1_name : domain->pmk_r0_name, ies,
-                        max_len);
+    len = vwifi_rsne_pmkid((const struct element *) base,
+                           reassoc ? psk->pmk_r1_name : domain->pmk_r0_name,
+                           ies, max_len);
     if (len < 0)
         return len;
     if (len + 5 + 2 + sizeof(*hdr) + (reassoc ? 2 + ETH_ALEN : 0) + 2 +
@@ -3475,9 +3572,9 @@ static int vwifi_ft_response(struct vwifi_vif *sta,
     ap_rsn = cfg80211_find_elem(WLAN_EID_RSN, bcn->ies, bcn->len);
     if (!vwifi_ft_target(ap_rsn))
         return -EOPNOTSUPP;
-    err =
-        vwifi_ft_rsne(ap_rsn, reassoc ? psk->pmk_r1_name : domain->pmk_r0_name,
-                      expected, sizeof(expected));
+    err = vwifi_rsne_pmkid(ap_rsn,
+                           reassoc ? psk->pmk_r1_name : domain->pmk_r0_name,
+                           expected, sizeof(expected));
     if (err < 0 || err != 2 + rsn->datalen || memcmp(rsn, expected, err))
         return -EINVAL;
 
@@ -3734,12 +3831,22 @@ static void vwifi_roamed(struct vwifi_vif *sta, struct cfg80211_bss *bss)
     cfg80211_roamed(sta->ndev, &info, GFP_ATOMIC);
 }
 
+static void vwifi_sae_detach(struct vwifi_vif *sta)
+{
+    if (!sta->firmware)
+        return;
+    sta->firmware->sta = NULL;
+    sta->firmware = NULL;
+    wake_up_interruptible(&sta->group->sae_wait);
+}
+
 /* Until userspace replies, this station is owned by the AP's pending
  * list, separate from its connected stations. vif_list_lock protects both
  * lists, the timeout and the BSS reference.
  */
 static void vwifi_end_pending(struct vwifi_vif *sta)
 {
+    vwifi_sae_detach(sta);
     cancel_delayed_work(&sta->pending_work);
     list_del_init(&sta->pending_list);
     sta->pending_ap = NULL;
@@ -3766,6 +3873,14 @@ static void vwifi_cancel_pending(struct vwifi_vif *sta)
 
 static void vwifi_fail_connect(struct vwifi_vif *sta, int status)
 {
+    if (sta->psk && sta->psk->sae && sta->psk->roaming) {
+        netif_carrier_off(sta->ndev);
+        eth_zero_addr(sta->bssid);
+        cfg80211_disconnected(sta->ndev, WLAN_REASON_UNSPECIFIED, NULL, 0,
+                              false, GFP_ATOMIC);
+        vwifi_cancel_pending(sta);
+        return;
+    }
     if (sta->ft) {
         if (sta->ft->added)
             vwifi_leave_ap(sta, sta->pending_ap);
@@ -3822,7 +3937,7 @@ static void vwifi_begin_pending(struct vwifi_vif *sta,
     vwifi_set_pending_timeout(sta, timeout);
 }
 
-/* PSK offload makes a successful CONNECT or ROAM the end of the handshake.
+/* PSK and SAE offload report CONNECT or ROAM at the end of the handshake.
  * Keep the BSS reference until the authenticator accepts message 4.
  */
 static void vwifi_psk_begin(struct vwifi_vif *sta,
@@ -4124,6 +4239,15 @@ static void vwifi_psk_authorized(struct vwifi_vif *sta)
     cancel_delayed_work(&sta->pending_work);
     sta->sta_authorized = true;
     sta->sme_state = SME_CONNECTED;
+    if (psk->sae) {
+        memcpy(sta->cache.binding, psk->sae->binding, SHA256_DIGEST_SIZE);
+        ether_addr_copy(sta->cache.bssid, sta->bssid);
+        sta->cache.ssid_len = sta->ssid_len;
+        memcpy(sta->cache.ssid, sta->ssid, sta->ssid_len);
+        memcpy(sta->cache.pmk, psk->pmk, WLAN_PMK_LEN);
+        memcpy(sta->cache.pmkid, psk->sae->pmkid, WLAN_PMKID_LEN);
+        sta->cache.expires = jiffies + 12 * 60 * 60 * HZ;
+    }
     netif_carrier_on(sta->ndev);
     if (psk->roaming)
         vwifi_roamed(sta, psk->bss);
@@ -4148,7 +4272,7 @@ static void vwifi_associate(struct vwifi_vif *sta,
     if (sta->psk && sta->psk->eap) {
         vwifi_1x_begin(sta, 0);
     } else if (sta->psk) {
-        vwifi_psk_begin(sta, bss, false, 0);
+        vwifi_psk_begin(sta, bss, sta->psk->roaming, 0);
         vwifi_new_sta(sta);
         return;
     }
@@ -4296,7 +4420,7 @@ static void vwifi_sae_work(struct work_struct *work)
             .key_mgmt_suite = WLAN_AKM_SUITE_SAE,
         };
 
-        if (sta->sae_state != VWIFI_SAE_START)
+        if (sta->sae_state != VWIFI_SAE_START || (sta->psk && sta->psk->sae))
             continue;
         ether_addr_copy(auth.bssid, sta->pending_ap->bssid);
         auth.ssid.ssid_len = sta->ssid_len;
@@ -4364,6 +4488,24 @@ static int vwifi_del_pmksa(struct wiphy *wiphy,
     unsigned int i;
     int err = -ENOENT;
 
+    if (vwifi_is_client(ap) &&
+        wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD)) {
+        struct vwifi_sae_cache *cache = &ap->cache;
+
+        spin_lock_bh(&vif_list_lock);
+        if (cache->expires &&
+            (!pmksa->bssid || ether_addr_equal(pmksa->bssid, cache->bssid)) &&
+            (!pmksa->ssid ||
+             (pmksa->ssid_len == cache->ssid_len &&
+              !memcmp(pmksa->ssid, cache->ssid, pmksa->ssid_len))) &&
+            (!pmksa->pmkid ||
+             !memcmp(pmksa->pmkid, cache->pmkid, WLAN_PMKID_LEN))) {
+            memzero_explicit(cache, sizeof(*cache));
+            err = 0;
+        }
+        spin_unlock_bh(&vif_list_lock);
+        return err;
+    }
     if (!vwifi_is_ap(ap) || !pmksa->bssid)
         return -EOPNOTSUPP;
 
@@ -4379,6 +4521,19 @@ static int vwifi_del_pmksa(struct wiphy *wiphy,
     }
     spin_unlock_bh(&vif_list_lock);
     return err;
+}
+
+static int vwifi_flush_pmksa(struct wiphy *wiphy, struct net_device *dev)
+{
+    struct vwifi_vif *sta = ndev_get_vwifi_vif(dev);
+
+    if (!vwifi_is_client(sta) ||
+        !wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD))
+        return -EOPNOTSUPP;
+    spin_lock_bh(&vif_list_lock);
+    memzero_explicit(&sta->cache, sizeof(sta->cache));
+    spin_unlock_bh(&vif_list_lock);
+    return 0;
 }
 
 static bool vwifi_match_pmkid(struct vwifi_vif *ap,
@@ -4413,6 +4568,22 @@ static bool vwifi_match_pmkid(struct vwifi_vif *ap,
     return false;
 }
 
+/* Both peers must accept the exchange. Hostapd uses EXTERNAL_AUTH on
+ * the AP even when the station's firmware supplies the PMK.
+ */
+static void vwifi_sae_complete(struct vwifi_vif *sta, bool ap, u16 status)
+{
+    if (status) {
+        vwifi_fail_connect(sta, status);
+    } else if (sta->sae_state == (ap ? VWIFI_SAE_STA_OK : VWIFI_SAE_AP_OK)) {
+        sta->sae_state = VWIFI_SAE_NONE;
+        vwifi_finish_connect(sta, sta->pending_ap, WLAN_STATUS_SUCCESS, NULL,
+                             0);
+    } else {
+        sta->sae_state = ap ? VWIFI_SAE_AP_OK : VWIFI_SAE_STA_OK;
+    }
+}
+
 static int vwifi_external_auth(struct wiphy *wiphy,
                                struct net_device *dev,
                                struct cfg80211_external_auth_params *params)
@@ -4437,7 +4608,7 @@ static int vwifi_external_auth(struct wiphy *wiphy,
                memcmp(sta->ssid, params->ssid.ssid, sta->ssid_len)) {
         goto out;
     }
-    if (sta->sae_state < VWIFI_SAE_WAIT)
+    if (sta->sae_state < VWIFI_SAE_WAIT || (!ap && sta->psk && sta->psk->sae))
         goto out;
 
     err = 0;
@@ -4449,18 +4620,316 @@ static int vwifi_external_auth(struct wiphy *wiphy,
         goto out;
     if (ap && !params->status && params->pmkid)
         vwifi_cache_pmkid(vif, params->bssid, params->pmkid);
-    if (params->status) {
-        vwifi_fail_connect(sta, params->status);
-    } else if (sta->sae_state == (ap ? VWIFI_SAE_STA_OK : VWIFI_SAE_AP_OK)) {
-        sta->sae_state = VWIFI_SAE_NONE;
-        vwifi_finish_connect(sta, sta->pending_ap, WLAN_STATUS_SUCCESS, NULL,
-                             0);
-    } else {
-        sta->sae_state = ap ? VWIFI_SAE_AP_OK : VWIFI_SAE_STA_OK;
-    }
+    vwifi_sae_complete(sta, ap, params->status);
 out:
     spin_unlock_bh(&vif_list_lock);
     return err;
+}
+
+/* Keep the credentials and result on a private file descriptor in the
+ * creating namespace. The AP's Authentication frames take the same path
+ * as for external auth, including the management frame rules.
+ */
+static void vwifi_sae_rx(struct vwifi_vif *sta,
+                         const struct ieee80211_mgmt *hdr,
+                         size_t len)
+{
+    size_t off = offsetof(struct ieee80211_mgmt, u.auth.variable);
+    struct vwifi_sae_file *fw = sta->firmware;
+    struct vwifi_sae_msg *msg;
+    struct sk_buff *skb;
+    u16 op, status;
+
+    if (!fw || len < off || len - off > sizeof(msg->data) ||
+        hdr->u.auth.auth_alg != cpu_to_le16(WLAN_AUTH_SAE) ||
+        !ether_addr_equal(hdr->sa, sta->pending_ap->bssid) ||
+        !ether_addr_equal(hdr->bssid, sta->pending_ap->bssid))
+        return;
+    op = le16_to_cpu(hdr->u.auth.auth_transaction);
+    status = le16_to_cpu(hdr->u.auth.status_code);
+    if (op != VWIFI_SAE_COMMIT && op != VWIFI_SAE_CONFIRM)
+        return;
+    if (status && status != WLAN_STATUS_ANTI_CLOG_REQUIRED &&
+        status != WLAN_STATUS_SAE_HASH_TO_ELEMENT) {
+        vwifi_fail_connect(sta, status);
+        return;
+    }
+    /* A peer can send its Confirm immediately after its Commit. */
+    if (skb_queue_len(&fw->rx) >= 2)
+        return;
+    skb = alloc_skb(sizeof(*msg), GFP_ATOMIC);
+    if (!skb)
+        return;
+    msg = skb_put_zero(skb, sizeof(*msg));
+    msg->op = op;
+    msg->status = status;
+    msg->len = len - off;
+    memcpy(msg->data, hdr->u.auth.variable, msg->len);
+    skb_queue_tail(&fw->rx, skb);
+    wake_up_interruptible(&sta->group->sae_wait);
+}
+
+static int vwifi_sae_open(struct inode *inode, struct file *file)
+{
+    struct vwifi_sae_file *fw;
+
+    if (!capable(CAP_NET_ADMIN))
+        return -EPERM;
+    fw = kzalloc(sizeof(*fw), GFP_KERNEL);
+    if (!fw)
+        return -ENOMEM;
+    fw->net = get_net(current->nsproxy->net_ns);
+    skb_queue_head_init(&fw->rx);
+    file->private_data = fw;
+    return nonseekable_open(inode, file);
+}
+
+static int vwifi_sae_release(struct inode *inode, struct file *file)
+{
+    struct vwifi_sae_file *fw = file->private_data;
+
+    spin_lock_bh(&vif_list_lock);
+    if (fw->sta)
+        vwifi_fail_connect(fw->sta, WLAN_STATUS_UNSPECIFIED_FAILURE);
+    spin_unlock_bh(&vif_list_lock);
+    skb_queue_purge(&fw->rx);
+    put_net(fw->net);
+    kfree(fw);
+    return 0;
+}
+
+static int vwifi_sae_next(struct vwifi_sae_file *fw, struct vwifi_sae_msg *msg)
+{
+    struct vwifi_group *group = vwifi_group(fw->net);
+    struct vwifi_mgmt *mgmt;
+    int ret = 0;
+
+    spin_lock_bh(&vif_list_lock);
+    if (fw->claimed) {
+        struct sk_buff *skb = skb_dequeue(&fw->rx);
+
+        if (!fw->sta)
+            ret = -ECANCELED;
+        else if (skb) {
+            memcpy(msg, skb->data, sizeof(*msg));
+            ret = sizeof(*msg);
+        }
+        kfree_skb(skb);
+    } else {
+        list_for_each_entry (mgmt, &group->mgmt, list) {
+            struct vwifi_vif *sta = mgmt->vif;
+
+            if (sta->sae_state != VWIFI_SAE_START || !sta->psk ||
+                !sta->psk->sae)
+                continue;
+            fw->sta = sta;
+            fw->claimed = true;
+            sta->firmware = fw;
+            sta->sae_state = VWIFI_SAE_WAIT;
+            msg->op = VWIFI_SAE_BEGIN;
+            msg->request = sta->psk->sae->request;
+            ret = sizeof(*msg);
+            break;
+        }
+    }
+    spin_unlock_bh(&vif_list_lock);
+    return ret;
+}
+
+static ssize_t vwifi_sae_read(struct file *file,
+                              char __user *buf,
+                              size_t len,
+                              loff_t *pos)
+{
+    struct vwifi_sae_file *fw = file->private_data;
+    struct vwifi_sae_msg msg = {};
+    int err, ret;
+
+    if (len != sizeof(msg))
+        return -EINVAL;
+    err = wait_event_interruptible(vwifi_group(fw->net)->sae_wait,
+                                   (ret = vwifi_sae_next(fw, &msg)) != 0);
+    if (!err && ret > 0 && copy_to_user(buf, &msg, sizeof(msg)))
+        err = -EFAULT;
+    memzero_explicit(&msg, sizeof(msg));
+    return err ?: ret;
+}
+
+static int vwifi_sae_tx(struct vwifi_vif *sta, const struct vwifi_sae_msg *msg)
+{
+    struct vwifi_mgmt_frame *tx;
+    struct ieee80211_mgmt *hdr;
+    size_t len = offsetof(struct ieee80211_mgmt, u.auth.variable) + msg->len;
+
+    if (msg->len > sizeof(msg->data) ||
+        (msg->op != VWIFI_SAE_COMMIT && msg->op != VWIFI_SAE_CONFIRM))
+        return -EINVAL;
+    tx = kzalloc(struct_size(tx, buf, len), GFP_ATOMIC);
+    if (!tx)
+        return -ENOMEM;
+    tx->chan = sta->pending_bss->channel;
+    tx->len = len;
+    hdr = (void *) tx->buf;
+    hdr->frame_control = cpu_to_le16(IEEE80211_STYPE_AUTH);
+    ether_addr_copy(hdr->sa, sta->ndev->dev_addr);
+    ether_addr_copy(hdr->da, sta->pending_ap->bssid);
+    ether_addr_copy(hdr->bssid, sta->pending_ap->bssid);
+    hdr->u.auth.auth_alg = cpu_to_le16(WLAN_AUTH_SAE);
+    hdr->u.auth.auth_transaction = cpu_to_le16(msg->op);
+    hdr->u.auth.status_code = cpu_to_le16(msg->status);
+    memcpy(hdr->u.auth.variable, msg->data, msg->len);
+    vwifi_mgmt_deliver(sta, tx);
+    kfree(tx);
+    return 0;
+}
+
+static ssize_t vwifi_sae_write(struct file *file,
+                               const char __user *buf,
+                               size_t len,
+                               loff_t *pos)
+{
+    struct vwifi_sae_file *fw = file->private_data;
+    struct vwifi_sae_msg msg;
+    struct vwifi_vif *sta;
+    int err = 0;
+
+    if (len != sizeof(msg))
+        return -EINVAL;
+    if (copy_from_user(&msg, buf, sizeof(msg))) {
+        err = -EFAULT;
+        goto out;
+    }
+    spin_lock_bh(&vif_list_lock);
+    sta = fw->sta;
+    if (!sta) {
+        err = -ECANCELED;
+    } else if (msg.op == VWIFI_SAE_ACCEPT) {
+        memcpy(sta->psk->pmk, msg.keys.pmk, WLAN_PMK_LEN);
+        memcpy(sta->psk->sae->pmkid, msg.keys.pmkid, WLAN_PMKID_LEN);
+        vwifi_sae_detach(sta);
+        vwifi_sae_complete(sta, false, WLAN_STATUS_SUCCESS);
+    } else {
+        err = vwifi_sae_tx(sta, &msg);
+    }
+    spin_unlock_bh(&vif_list_lock);
+out:
+    memzero_explicit(&msg, sizeof(msg));
+    return err ?: (ssize_t) len;
+}
+
+static const struct file_operations vwifi_sae_fops = {
+    .owner = THIS_MODULE,
+    .open = vwifi_sae_open,
+    .release = vwifi_sae_release,
+    .read = vwifi_sae_read,
+    .write = vwifi_sae_write,
+};
+
+/* Start with the original CONNECT on each roam. Neither a PMKID nor an
+ * H2E bit supplied by the firmware should follow us to another AP.
+ */
+static int vwifi_sae_ies(struct vwifi_vif *sta, bool cached)
+{
+    struct vwifi_sae *sae = sta->psk->sae;
+    size_t size = sae->ie_len + 4 + WLAN_PMKID_LEN + 3;
+    const struct element *elem;
+    u8 *ies = kmalloc(size, GFP_ATOMIC), *pos = ies;
+    bool ext = false;
+
+    if (!ies)
+        return -ENOMEM;
+    for_each_element(elem, sae->ies, sae->ie_len)
+    {
+        if (cached && elem->id == WLAN_EID_RSN) {
+            int n = vwifi_rsne_pmkid(elem, sae->pmkid, pos, ies + size - pos);
+
+            if (n < 0) {
+                kfree(ies);
+                return n;
+            }
+            pos += n;
+            cached = false;
+            continue;
+        }
+        memcpy(pos, elem, 2 + elem->datalen);
+        if (elem->id == WLAN_EID_RSNX && elem->datalen) {
+            ext = true;
+            if (sae->request.h2e)
+                pos[2] |= WLAN_RSNX_CAPA_SAE_H2E;
+            else
+                pos[2] &= ~WLAN_RSNX_CAPA_SAE_H2E;
+        }
+        pos += 2 + elem->datalen;
+    }
+    if (!for_each_element_completed(elem, sae->ies, sae->ie_len)) {
+        kfree(ies);
+        return -EINVAL;
+    }
+    if (!ext && sae->request.h2e) {
+        *pos++ = WLAN_EID_RSNX;
+        *pos++ = 1;
+        *pos++ = WLAN_RSNX_CAPA_SAE_H2E;
+    }
+    kfree(sta->assoc_ie);
+    sta->assoc_ie = ies;
+    sta->assoc_ie_len = pos - ies;
+    return 0;
+}
+
+static void vwifi_sae_begin(struct vwifi_vif *sta, unsigned long rejoin)
+{
+    struct vwifi_vif *ap = sta->pending_ap;
+    struct vwifi_sae *sae = sta->psk->sae;
+    struct vwifi_sae_request *r = &sae->request;
+    struct vwifi_sae_cache *cache = &sta->cache;
+    const struct element *ext =
+        cfg80211_find_elem(WLAN_EID_RSNX, ap->beacon.ies, ap->beacon.len);
+    unsigned int i = vwifi_pmkid_index(ap, sta->ndev->dev_addr);
+    bool cached;
+
+    ether_addr_copy(r->sta, sta->ndev->dev_addr);
+    ether_addr_copy(r->ap, ap->bssid);
+    r->h2e = sae->pwe == NL80211_SAE_PWE_HASH_TO_ELEMENT ||
+             (sae->pwe != NL80211_SAE_PWE_HUNT_AND_PECK && ext &&
+              ext->datalen && (ext->data[0] & WLAN_RSNX_CAPA_SAE_H2E));
+    /* The AP SME can reject a stale PMKID locally. Retry with SAE
+     * before reporting the association.
+     */
+    sha256((const u8 *) r, sizeof(*r), sae->binding);
+    cached =
+        cache->expires && time_before(jiffies, cache->expires) &&
+        !crypto_memneq(sae->binding, cache->binding, sizeof(sae->binding)) &&
+        i < ap->n_pmkids &&
+        !memcmp(cache->pmkid, ap->pmkids[i].id, WLAN_PMKID_LEN);
+    if (cached) {
+        memcpy(sta->psk->pmk, cache->pmk, WLAN_PMK_LEN);
+        memcpy(sae->pmkid, cache->pmkid, WLAN_PMKID_LEN);
+    } else {
+        memzero_explicit(cache, sizeof(*cache));
+    }
+    if (vwifi_sae_ies(sta, cached)) {
+        vwifi_fail_connect(sta, WLAN_STATUS_INVALID_IE);
+    } else if (cached) {
+        if (vwifi_auth_blocked(sta, ap, NULL)) {
+            vwifi_fail_connect(sta, -1);
+        } else if (rejoin) {
+            /* A cache hit has no authentication round trip to let
+             * hostapd process the previous DEL_STATION.
+             */
+            if (vwifi_assoc_req_blocked(sta, ap, sta->pending_reassoc, NULL) ||
+                vwifi_assoc_resp_blocked(sta, ap, sta->pending_reassoc, NULL)) {
+                vwifi_fail_connect(sta, -1);
+                return;
+            }
+            sta->pending_rejoin = true;
+            vwifi_set_pending_timeout(sta, rejoin);
+        } else {
+            vwifi_finish_connect(sta, ap, WLAN_STATUS_SUCCESS, NULL, 0);
+        }
+    } else {
+        sta->sae_state = VWIFI_SAE_START;
+        wake_up_interruptible(&sta->group->sae_wait);
+    }
 }
 
 static int vwifi_local_connect(struct vwifi_vif *sta,
@@ -4483,7 +4952,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
 
     if (!ie && sme->ie_len)
         return -ENOMEM;
-    if (sme->crypto.psk || sme->want_1x) {
+    if (sme->crypto.psk || sme->want_1x || sme->crypto.sae_pwd) {
         psk = vwifi_psk_new(sta->wdev.wiphy, sme);
         if (IS_ERR(psk)) {
             kfree(ie);
@@ -4522,7 +4991,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         goto out;
     }
     ap_mlme = !(ap->wdev.wiphy->flags & WIPHY_FLAG_HAVE_AP_SME);
-    if (ap_mlme && (!psk || psk->eap || reassoc)) {
+    if (ap_mlme && (!psk || psk->eap || psk->sae || reassoc)) {
         err = -EOPNOTSUPP;
         goto out;
     }
@@ -4533,7 +5002,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         goto out;
     }
 
-    if (sae && (!(sme->flags & CONNECT_REQ_EXTERNAL_AUTH_SUPPORT) ||
+    if (sae && ((!psk && !(sme->flags & CONNECT_REQ_EXTERNAL_AUTH_SUPPORT)) ||
                 !ap->ap_external_auth || sme->crypto.n_akm_suites != 1 ||
                 sme->crypto.akm_suites[0] != WLAN_AKM_SUITE_SAE)) {
         err = -EOPNOTSUPP;
@@ -4546,7 +5015,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     }
 
     /* SAE authentication uses real management frames. Its association
-     * follows external auth. For OWE, the request goes to hostapd now
+     * follows authentication. For OWE, the request goes to hostapd now
      * and its response arrives through update_owe_info.
      */
     if (!sae && !ap_mlme) {
@@ -4583,7 +5052,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
      * another association. External auth and OWE already
      * wait for the AP before adding the station.
      */
-    if (!sae && !owe && !invalid_pmkid &&
+    if ((!sae || psk) && !owe && !invalid_pmkid &&
         ether_addr_equal(sta->last_bssid, ap->bssid)) {
         unsigned long elapsed = jiffies - sta->last_leave;
         unsigned long interval = msecs_to_jiffies(VWIFI_REJOIN_MS);
@@ -4622,7 +5091,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
 
         sta->pending_reassoc = reassoc;
         sta->pending_had_link = had_link;
-        sta->pending_rejoin = !!rejoin;
+        sta->pending_rejoin = !sae && rejoin;
         /* Ordinary device SME connections have no userspace exchanges
          * between authentication and association. Hold completion for
          * the combined delays, still allowing the AP to reject the STA.
@@ -4636,6 +5105,8 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
             vwifi_fail_connect(sta, VWIFI_STATUS_INVALID_PMKID);
         } else if (owe) {
             vwifi_start_owe(sta);
+        } else if (sae && sta->psk) {
+            vwifi_sae_begin(sta, rejoin);
         } else if (sae) {
             sta->sae_state = VWIFI_SAE_START;
             schedule_work(&sta->radio->sae_work);
@@ -4699,6 +5170,19 @@ static int vwifi_roam(struct vwifi_vif *sta,
     }
     if (!(ap->wdev.wiphy->flags & WIPHY_FLAG_HAVE_AP_SME))
         return -EOPNOTSUPP;
+    if (sta->psk && sta->psk->sae) {
+        if (!ap->ap_external_auth || delay_ms)
+            return -EOPNOTSUPP;
+        bss = vwifi_report_ap(sta, ap, true);
+        if (!bss)
+            return -ENOENT;
+        vwifi_unlink_sta(sta, true);
+        sta->psk->roaming = true;
+        sta->pending_reassoc = true;
+        vwifi_begin_pending(sta, ap, bss, msecs_to_jiffies(5000));
+        vwifi_sae_begin(sta, 0);
+        return 0;
+    }
     if (vwifi_auth_blocked(sta, ap, NULL) ||
         vwifi_assoc_req_blocked(sta, ap, true, NULL) ||
         vwifi_assoc_resp_blocked(sta, ap, true, NULL))
@@ -6158,6 +6642,7 @@ static struct cfg80211_ops vwifi_cfg_ops = {
     .external_auth = vwifi_external_auth,
     .set_pmksa = vwifi_set_pmksa,
     .del_pmksa = vwifi_del_pmksa,
+    .flush_pmksa = vwifi_flush_pmksa,
     .set_pmk = vwifi_set_pmk,
     .del_pmk = vwifi_del_pmk,
     .get_station = vwifi_get_station,
@@ -6291,6 +6776,7 @@ static int __net_init vwifi_net_init(struct net *net)
     struct vwifi_group *group = vwifi_group(net);
 
     INIT_LIST_HEAD(&group->mgmt);
+    init_waitqueue_head(&group->sae_wait);
     INIT_LIST_HEAD(&group->ap_list);
     INIT_LIST_HEAD(&group->ibss_list);
     INIT_LIST_HEAD(&group->signals);
@@ -6392,6 +6878,8 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
             wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
         else if (!strcmp(name, "unprot_mlme"))
             bands->radio.unprot_mlme = true;
+        else if (!strcmp(name, "sae_offload"))
+            wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
         else if (!strcmp(name, "psk_offload"))
             wiphy_ext_feature_set(wiphy,
                                   NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
@@ -7964,6 +8452,7 @@ static void vwifi_debugfs_init(void)
     vwifi_debugfs = debugfs_create_dir("vwifi", NULL);
     debugfs_create_file("control", 0600, vwifi_debugfs, NULL,
                         &vwifi_control_fops);
+    debugfs_create_file("sae", 0600, vwifi_debugfs, NULL, &vwifi_sae_fops);
 }
 
 static void vwifi_debugfs_exit(void)
