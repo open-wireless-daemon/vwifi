@@ -9,6 +9,9 @@ let
   inherit (pkgs) lib;
   inherit (import ci { inherit owdSrc ellSrc series; }) kernels owd;
   inherit (kernels) kernel;
+  # Older clients install the same SAE keys without lifetime attributes.
+  pmksaTiming = lib.hasInfix "ReauthThreshold" (builtins.readFile (owdSrc + "/src/pmksa.c"));
+  pmksaPython = pkgs.python312.withPackages (p: [ p.pyroute2 ]);
   module = pkgs.stdenv.mkDerivation {
     name = "vwifi-${kernel.version}";
     src = lib.fileset.toSource {
@@ -72,6 +75,9 @@ let
         vlans = lib.mkForce [];
       };
       environment.systemPackages = [ owd peers firmware pkgs.iw pkgs.dnsmasq ];
+      environment.etc."pmksa".source = pkgs.writeShellScript "pmksa" ''
+        exec ${pmksaPython}/bin/python3 ${./pmksa_cmd.py} "$@"
+      '';
       environment.etc."p2p-python".source = pkgs.writeShellScript "p2p-python" ''
         export PYTHONPATH=${pkgs.python312Packages.dbus-python}/${pkgs.python312.sitePackages}
         exec ${pkgs.python312}/bin/python3 "$@"
@@ -93,7 +99,9 @@ let
       };
       system.stateVersion = "26.05";
     };
-    testScript = if reconnect then builtins.readFile ./reconnect.py else
+    testScript = if reconnect then builtins.readFile ./reconnect.py else ''
+      pmksa_timing = ${if pmksaTiming then "True" else "False"}
+    '' +
       lib.concatMapStringsSep "\n" builtins.readFile [
         ./owd.py
         ./namespaces.py
@@ -103,6 +111,7 @@ let
         ./eap.py
         ./ft.py
         ./owe.py
+        ./pmksa.py
         ./sae.py
         ./sae_offload.py
         ./inject_scan.py

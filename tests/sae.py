@@ -22,6 +22,8 @@ EOF""")
     try:
         wait("journalctl -u sae | grep AP-ENABLED")
         machine.succeed("ip -n sae addr add 192.0.2.1/24 dev vw0",
+                        "mkdir -p /etc/iwd",
+                        "printf '[PMKSA]\\nLifetime=12\\nReauthThreshold=50\\n' >/etc/iwd/main.conf",
                         "systemctl start owd")
         wait("iwctl station vw1 show")
         machine.succeed("iwctl station vw1 scan")
@@ -49,26 +51,92 @@ EOF""")
         wait(f"{sta_info} | grep AUTHORIZED")
         details = machine.succeed(sta_info)
         assert "AKMSuiteSelector=00-0f-ac-8" in details and "[MFP]" in details, details
+        assert "sae_group=19" in details, details
+        sae_ping = "ping -I vw1 -c 1 -W 2 192.0.2.1"
+        invalid_id = "journalctl -u owd -I | grep 'connect-failed, status: 53'"
         machine.succeed("ip addr add 192.0.2.2/24 dev vw1",
-                        "ping -I vw1 -c 1 -W 2 192.0.2.1")
+                        sae_ping)
 
-        with subtest("Reuse the SAE PMKSA and retry after the AP flushes it"):
-            for flush in (False, True):
-                machine.succeed("iwctl station vw1 disconnect")
-                wait(f"{sta_info} | grep -x FAIL")
-                if flush:
-                    machine.succeed(f"{sae_ap} pmksa_flush | grep -x OK")
-                machine.succeed("timeout 20 iwctl station vw1 connect vwifi-sae")
-                wait(f"{sta_info} | grep AUTHORIZED")
-                if flush:
-                    wait("journalctl -u owd -I | grep 'connect-failed, status: 53'")
-                    machine.succeed(f"{sta_info} | grep '^sae_group='")
-                else:
-                    wait("journalctl -u owd -I | grep 'Skipping SAE by using PMKSA cache'")
-                    machine.fail(f"{sta_info} | grep '^sae_group='")
-                machine.succeed("ping -I vw1 -c 1 -W 2 192.0.2.1")
+        def sae_disconnect() -> None:
+            machine.succeed("iwctl station vw1 disconnect")
+            wait(f"{sta_info} | grep -x FAIL")
+
+        def sae_reconnect(fresh: bool) -> None:
+            machine.succeed("timeout 20 iwctl station vw1 connect vwifi-sae")
+            wait(f"{sta_info} | grep AUTHORIZED")
+            if fresh:
+                machine.succeed(f"{sta_info} | grep -x 'sae_group=19'")
+            else:
+                machine.fail(f"{sta_info} | grep '^sae_group='")
+            machine.succeed(sae_ping)
+
+        with subtest("Reinstall the station PMKSA with only its remaining lifetime"):
+            wait(f"grep '^pmksa vw_phy1 {ap0} ' {ctl}")
+            stats, entries = pmksa_state()
+            first = entries[ap0]
+            assert stats["sets"] == 1 and first["eligible"]
+            if pmksa_timing:
+                # OWD rounds seconds down, then takes a whole percentage
+                # of the transmitted lifetime. Allow for both roundings.
+                assert first["lifetime"] in (11, 12) and 49 <= first["threshold"] <= 54
+                machine.succeed("sleep 1.2")
+            else:
+                assert first["lifetime"] == first["threshold"] == 0
+            sae_disconnect()
+            assert pmksa_state()[1][ap0] == first
+            sae_reconnect(fresh=False)
+            wait("journalctl -u owd -I | grep 'Skipping SAE by using PMKSA cache'")
+            stats, entries = pmksa_state()
+            reused = entries[ap0]
+            assert stats["sets"] == 2 and stats["hits"] == 1 and reused["eligible"]
+            if pmksa_timing:
+                assert 0 < reused["lifetime"] < first["lifetime"]
+                assert 0 < reused["threshold"] < first["threshold"]
+                assert 0 <= first["expires_ms"] - reused["expires_ms"] <= 1000
+                assert 0 <= first["reauth_ms"] - reused["reauth_ms"] <= 150
+
+        if pmksa_timing:
+            with subtest("OWD retires the station entry before expiry with the AP cache intact"):
+                wait(f"grep '^pmksa_stats vw_phy1 .*deleted=1 ' {ctl}")
+                stats, entries = pmksa_state()
+                assert not entries and stats["expired"] == 0
+                assert reused["reauth_ms"] <= stats["now_ms"] < reused["expires_ms"]
+                machine.succeed(sae_ping, f"{sae_ap} pmksa | grep -i {client_mac}")
+                sae_disconnect()
+                sae_reconnect(fresh=True)
+                machine.fail(invalid_id)
+                stats, entries = pmksa_state()
+                assert stats["sets"] == 3 and entries[ap0]["eligible"]
+
+        with subtest("An explicit CONNECT works after a station-only FLUSH"):
+            machine.succeed("/etc/pmksa vw1 flush", sae_ping)
+            assert not pmksa_state()[1]
+            sae_disconnect()
+            sae_reconnect(fresh=False)
+            machine.fail(invalid_id)
+            assert pmksa_state()[0]["hits"] == 1
+
+        with subtest("Retry SAE after the AP rejects an otherwise eligible PMKID"):
+            sae_disconnect()
+            assert pmksa_state()[1][ap0]["eligible"]
+            machine.succeed(f"{sae_ap} pmksa_flush | grep -x OK")
+            sae_reconnect(fresh=True)
+            wait(invalid_id)
+
+        if pmksa_timing:
+            with subtest("Keep the authorized link through reauthentication and hard expiry"):
+                stats, entries = pmksa_state()
+                assert entries[ap0]["eligible"]
+                machine.succeed("ping -I vw1 -c 14 -W 1 192.0.2.1 | grep '14 received, 0% packet loss'",
+                                f"{sta_info} | grep AUTHORIZED")
+                later, remaining = pmksa_state()
+                assert later["now_ms"] > entries[ap0]["expires_ms"] and not remaining
+                assert later["deleted"] == stats["deleted"] + 1 and later["expired"] == 0
+                assert later["sets"] == stats["sets"]
+        machine.fail("journalctl -u owd -I | grep 'SET_PMKSA failed'")
     except Exception:
         print(machine.execute("journalctl -b -u owd -u sae; iw dev; dmesg | tail -40")[1])
         raise
-    machine.succeed("systemctl stop owd sae", "rmmod vwifi", "ip netns del sae")
+    machine.succeed("systemctl stop owd sae", "rm /etc/iwd/main.conf",
+                    "rmmod vwifi", "ip netns del sae")
     machine.fail("dmesg | grep -E 'BUG:|WARNING:|Oops:|Call trace:'")
