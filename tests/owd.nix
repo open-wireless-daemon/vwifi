@@ -42,15 +42,18 @@ let
       install -Dm755 vwifi-sae "$out/bin/vwifi-sae"
     '';
   };
+  # With --argstr owdSrc the source is a string. Copy each fixture into
+  # the store so /etc links in the VM never point into the host checkout.
+  fixture = path: builtins.path { path = "${owdSrc}/autotests/${path}"; };
   run = reconnect: pkgs.testers.runNixOSTest {
     name = "vwifi-owd-${series}" + lib.optionalString reconnect "-reconnect";
     globalTimeout = if reconnect then 900 else 360;
     nodes.machine = {
       boot.kernelPackages = pkgs.linuxPackagesFor kernel;
       environment.etc."vwifi.ko".source = "${module}/vwifi.ko";
-      environment.etc."p2p.conf".source = owdSrc + "/autotests/testP2P/rad1-p2p.conf";
-      environment.etc."eap/certs".source = owdSrc + "/autotests/misc/certs";
-      environment.etc."eap/users".source = owdSrc + "/autotests/misc/secrets/eap-user.text";
+      environment.etc."p2p.conf".source = fixture "testP2P/rad1-p2p.conf";
+      environment.etc."eap/certs".source = fixture "misc/certs";
+      environment.etc."eap/users".source = fixture "misc/secrets/eap-user.text";
       boot.kernelModules = [
         "af_alg" "algif_hash" "algif_skcipher" "algif_aead" "pkcs8_key_parser"
       ];
