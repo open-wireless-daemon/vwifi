@@ -159,9 +159,14 @@ vht_oper_centr_freq_seg0_idx=42""")
         connected(2, ap2, 5180)
 
     with subtest("Kick a station and stop a connected AP"):
+        # The previous test needed AutoConnect off during the stalled roam.
+        # After an AP kick OWD scans again and selects the highest-ranked BSS.
+        control("signal vw_phy1 vw_phy0 -35")
+        control("signal vw_phy1 vw_phy2 -85")
+        machine.succeed("iwctl known-networks vwifi-test set-property AutoConnect yes")
         machine.succeed(f"hostapd_cli -i vw2 deauthenticate {sta_mac} reason=4 | grep OK")
-        # OWD retries another BSS on the same network after an AP kick.
         connected(0, ap0, 2437)
+        machine.succeed("iwctl known-networks vwifi-test set-property AutoConnect no")
         machine.fail(f"ip netns exec ap2 iw dev vw2 station get {sta_mac}")
         machine.succeed("systemctl stop ap2")
         assert ap2 not in machine.succeed("iw dev vw1 scan dump")
