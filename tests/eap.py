@@ -91,8 +91,13 @@ EAP-TLS-ClientKey=/etc/eap/certs/cert-client-key-pkcs8.pem""")
             eap_handshake(0, 1, ttls_ports + 1)
             machine.succeed("iwctl station vw1 disconnect")
             wait(f"hostapd_cli -i vw0 sta {sta_mac} | grep -x FAIL")
+            # Let linkwatch deactivate the TX queue before reconnecting.
+            # A lost first reply would make hostapd repeat Request/Identity.
+            wait("grep -x down /sys/class/net/vw1/operstate")
             machine.succeed(eap_connect)
             eap_handshake(0, 2, ttls_ports + 2)
+            machine.succeed(f"hostapd_cli -i vw0 sta {sta_mac} | "
+                            "grep -x dot1xAuthEapolReqIdFramesTx=1")
             control("filter vw_phy2 vw_phy1 0 0")
             control(f"roam vw_phy1 {ap2} 200")
             eap_handshake(2, 1, ttls_ports + 3)
