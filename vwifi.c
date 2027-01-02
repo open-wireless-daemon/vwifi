@@ -31,6 +31,7 @@
 #include <linux/workqueue.h>
 #include <net/cfg80211.h>
 #include <net/netns/generic.h>
+#include <net/sch_generic.h>
 #include <uapi/linux/virtio_net.h>
 
 #include <linux/netlink.h>
@@ -336,6 +337,7 @@ struct vwifi_vif {
             size_t assoc_ie_len;
             bool control_port, mfp;
             bool sta_authorized, ap_authorized;
+            bool waiting_for_tx;
             struct vwifi_psk *psk;
             struct vwifi_ft *ft;
             struct delayed_work roam_work;
@@ -3807,6 +3809,31 @@ static void vwifi_new_sta(struct vwifi_vif *sta)
                      GFP_ATOMIC);
 }
 
+static int vwifi_netdev_event(struct notifier_block *nb,
+                              unsigned long event,
+                              void *ptr)
+{
+    struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+    struct vwifi_vif *sta;
+
+    if (event != NETDEV_CHANGE || dev->netdev_ops != &vwifi_ndev_ops)
+        return NOTIFY_DONE;
+
+    sta = ndev_get_vwifi_vif(dev);
+    spin_lock_bh(&vif_list_lock);
+    if (sta->waiting_for_tx && netif_carrier_ok(dev) &&
+        !qdisc_tx_is_noop(dev)) {
+        sta->waiting_for_tx = false;
+        vwifi_new_sta(sta);
+    }
+    spin_unlock_bh(&vif_list_lock);
+    return NOTIFY_DONE;
+}
+
+static struct notifier_block vwifi_netdev_notifier = {
+    .notifier_call = vwifi_netdev_event,
+};
+
 static void vwifi_roam_work(struct work_struct *work)
 {
     struct vwifi_vif *sta =
@@ -3855,7 +3882,9 @@ static void vwifi_unlink_sta(struct vwifi_vif *sta, bool leaving)
     sta->roam_pending = false;
     cancel_delayed_work(&sta->roam_work);
     vwifi_flush_frames(sta);
-    if (sta->ap->wdev.wiphy->flags & WIPHY_FLAG_HAVE_AP_SME)
+    if (sta->waiting_for_tx)
+        sta->waiting_for_tx = false;
+    else if (sta->ap->wdev.wiphy->flags & WIPHY_FLAG_HAVE_AP_SME)
         cfg80211_del_sta(vwifi_sta_device(sta->ap), sta->ndev->dev_addr,
                          GFP_ATOMIC);
     else if (leaving)
@@ -4409,7 +4438,14 @@ static void vwifi_associate(struct vwifi_vif *sta,
                          sta->assoc_ie_len, resp_ie, resp_ie_len,
                          WLAN_STATUS_SUCCESS, GFP_ATOMIC,
                          NL80211_TIMEOUT_UNSPECIFIED);
-    vwifi_new_sta(sta);
+    /* Linkwatch activates the TX queue asynchronously after carrier-on.
+     * Wait for its NETDEV_CHANGE before letting hostapd start EAPOL or
+     * the noop qdisc can discard the station's first reply.
+     */
+    if (qdisc_tx_is_noop(sta->ndev))
+        sta->waiting_for_tx = true;
+    else
+        vwifi_new_sta(sta);
     vwifi_check_cqm(sta);
 }
 
@@ -8646,6 +8682,10 @@ static int __init vwifi_init(void)
     if (err)
         goto unregister_parent;
 
+    err = register_netdevice_notifier(&vwifi_netdev_notifier);
+    if (err)
+        goto unregister_pernet;
+
     mutex_lock(&vwifi_control_lock);
     for (int i = 0; i < station; i++) {
         char name[VWIFI_WIPHY_NAME_LEN];
@@ -8682,6 +8722,8 @@ static int __init vwifi_init(void)
 release_netlink:
     netlink_kernel_release(nl_sk);
 free_radios:
+    unregister_netdevice_notifier(&vwifi_netdev_notifier);
+unregister_pernet:
     unregister_pernet_device(&vwifi_net_ops);
 unregister_parent:
     platform_driver_unregister(&vwifi_driver);
@@ -8695,6 +8737,7 @@ static void __exit vwifi_exit(void)
 
     unregister_virtio_driver(&virtio_vwifi);
     netlink_kernel_release(nl_sk);
+    unregister_netdevice_notifier(&vwifi_netdev_notifier);
     unregister_pernet_device(&vwifi_net_ops);
     platform_driver_unregister(&vwifi_driver);
     platform_device_unregister(vwifi_parent);
