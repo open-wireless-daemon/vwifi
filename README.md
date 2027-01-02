@@ -66,7 +66,13 @@ count, drop or delay management frames or suppress just the ACK.
 Use [`inject`](tests/README.md#frame-injection) to supply a received
 802.11 management or data frame to one virtual radio.
 [Reading the file](tests/README.md#reading-the-control-file) lists the
-group's radios, overrides, rules and remaining counts.
+group's radios, overrides, rules, remaining counts and station PMKSA
+deadlines.
+
+With external-auth SAE, OWD runs the handshake and can install up to 16
+[station PMKSAs](tests/README.md#station-pmksas) through nl80211. This
+works with the default radio settings. Each station keeps its own cache
+across disconnects. Retiring a cache entry leaves an authorized link up.
 
 All features in the optional `features=` list on `add` are off by default.
 

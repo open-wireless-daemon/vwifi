@@ -157,10 +157,18 @@ the rejection before the driver's external authentication timeout.
 The test then enables group 19 and retries with hash-to-element and
 an anti-clogging token. The station joins after both peers report success.
 OWD reconnects using its cached PMKSA, then retries SAE after hostapd
-flushes the AP cache and vwifi reports an invalid PMKID. Each AP keeps
-one identifier per peer for up to 16 peers, discarding the oldest entry
-when full. Hostapd manages expiry. With external authentication the driver
-stores no PMK.
+flushes the AP cache and vwifi reports an invalid PMKID. A station-only
+flush also exercises a reconnect where only OWD and the AP have the key.
+With clients that support `ReauthThreshold`, the test sets a 12-second
+lifetime at 50%. It checks the shorter lifetime on reuse, waits for OWD
+to delete the entry, and requires fresh SAE while hostapd still has the
+PMKSA. Fourteen consecutive pings span both deadlines on an authorized
+link. Older clients exercise installation and reuse without timing fields.
+
+The [direct nl80211 test](pmksa.py) runs without OWD. It checks autonomous
+expiry, two BSSIDs, a late delete after replacement, selective removal,
+flush, interface isolation, MAC changes and teardown with a timer armed.
+The [guest helper](pmksa_cmd.py) uses synthetic keys.
 
 The [SAE offload test](sae_offload.py) starts the firmware helper and
 connects with hunting and pecking after checking a group rejection and
@@ -544,14 +552,86 @@ To drop the first DPP Authentication Response in a worker's group, run
 echo 'mgmt_filter * * d0 1 24 0409506f9a1a0101' > /sys/kernel/debug/vwifi/control
 ```
 
+### Station PMKSAs
+
+On a station without `sae_offload`, `SET_PMKSA` accepts a BSSID,
+16-byte PMKID and 32-byte PMK. The BSSID suffices even when nl80211
+omits the SSID. Each interface holds one entry per BSSID for up to
+16 BSSIDs. A new BSSID at capacity returns `ENOSPC`. Disconnecting
+keeps the cache. Bringing the interface down, changing its role or
+removing it erases the entries before another identity can use them.
+
+The driver measures both deadlines from the time of installation on
+`CLOCK_BOOTTIME`. The reauthentication percentage applies to the
+remaining lifetime in the request. For example, 100 seconds at 70%
+and a reinstall 40 seconds later with 60 seconds at 50% give the same
+deadlines. A reinstall of the same PMKID can shorten either deadline
+but cannot extend it. An omitted lifetime sets no expiry on a new entry.
+
+At the threshold the entry becomes ineligible for reuse. At expiry the
+driver erases it, even if userspace never sends `DEL_PMKSA`. A delete
+matches the BSSID and any supplied PMKID, so a late delete for a replaced
+or expired entry succeeds harmlessly. `FLUSH_PMKSA` clears just that
+station. These operations leave the current association and traffic
+keys alone. The simulator does not initiate a roam or force a disconnect
+at expiry.
+
+OWD chooses the PMKID in `CONNECT` and runs EAPOL. The AP checks the
+offered PMKID independently and can reject it with status 53. Each AP
+keeps one identifier per peer for up to 16 peers, discarding the oldest
+when full. Hostapd manages AP expiry. With `sae_offload`, the station
+firmware manages a separate single-entry cache.
+
+#### ARM64 validation
+
+The Linux 7.3.8 guest used vwifi driver `f605d35`, tests `55e0dfb`,
+OWD `45ea4fda` and ELL `712be054`. The first direct station SET failed
+with `EOPNOTSUPP` on vwifi `af655e1`. The full guest passed all 101
+subtests, including external-auth SAE and SAE offload. The OWD
+cross-checks used a private copy of its CI expression with the local
+vwifi source.
+
+| Test | Configured lifetime and threshold | Observed at SET | Result |
+| --- | --- | --- | --- |
+| Direct nl80211 | 4 s at 25% | 4 s at 25% | Ineligible after 1 s, then one expiry and no DEL |
+| External-auth SAE | 12 s at 50% | 11 s at 54%, then 10 s at 44% | Both deadlines held on reuse. Fresh SAE followed DEL. All 14 pings succeeded. |
+| OWD `testPMKSA-SAE` | 8 s at 25% | 7 s at 28% | One DEL and fresh SAE on reconnect |
+| OWD `testSAE-roam` | 20 s at 10% | 19 s at 10% for both APs | Two DELs and fresh SAE on return |
+| OWD `master` at `df86d1d1` | Unspecified | Both attributes omitted | The station retained the entry and counted a hit on reconnect. |
+
+OWD rounds the remaining lifetime down to whole seconds and recomputes
+the percentage against those seconds. Observed values can vary with
+handshake timing. One OWD cross-check reported a failed reconnect in
+`test_pmksa_reauthentication`. Both FullMAC suites passed on rerun,
+and the reauthentication case then passed five consecutive times. The
+cause of the single failure remains unknown.
+
 ### Reading the control file
 
 Read the same file from the creating namespace to see one line per radio,
 signal override and rule, including radios moved to another namespace.
-Each `radio PHY MAC` line uses the permanent MAC. Other lines follow the
+Each `radio PHY MAC` line uses the permanent MAC. Rule lines follow the
 write syntax, with EtherTypes in hex, explicit offsets for byte patterns,
 an explicit management action and any `freq`, `delay` and `status_delay`
 options. Line order is unspecified.
+
+After the first successful station install, the control file also shows
+read-only counters and one line per retained entry. It omits both PMKs
+and PMKIDs.
+
+```text
+pmksa_stats vw_phy1 sets=2 hits=1 deleted=0 expired=0 now_ms=126137
+pmksa vw_phy1 00:76:77:30:00:00 lifetime=10 threshold=44 eligible=1 reauth_ms=130374 expires_ms=135434
+```
+
+`sets` counts successful installations including replacements. `hits`
+counts eligible station PMKIDs offered in SAE reconnects, even if the AP
+rejects them. `deleted` counts matching userspace deletes and `expired`
+counts entries removed at hard expiry. Flushes increment neither.
+`lifetime` and `threshold` show the last supplied seconds and percent.
+The `_ms` fields give absolute milliseconds since boot, including suspend.
+Zero denotes an unspecified timing value or deadline. Reading the file
+does not retire entries.
 
 For example, observe one Neighbor Report Response from an AP to a station.
 
