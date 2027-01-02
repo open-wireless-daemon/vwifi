@@ -161,6 +161,22 @@ struct vwifi_pmkid {
     u8 id[WLAN_PMKID_LEN];
 };
 
+/* Userspace supplies these entries through SET_PMKSA. Neither the AP
+ * SME nor the SAE offload helper owns this copy of the station keys.
+ */
+struct vwifi_pmksa {
+    u8 bssid[ETH_ALEN], pmkid[WLAN_PMKID_LEN], pmk[WLAN_PMK_LEN];
+    u32 lifetime;
+    u8 threshold;
+    ktime_t reauth, expires;
+};
+
+struct vwifi_pmksa_cache {
+    struct hrtimer timer;
+    struct vwifi_pmksa entries[VWIFI_MAX_PMKIDS];
+    unsigned int count, sets, hits, deleted, expired;
+};
+
 /* Include both addresses, SSID, password and PWE method in the lookup,
  * even if the BSSID hasn't changed. Keep a digest of the request so
  * the cache does not retain the password after disconnect.
@@ -360,6 +376,7 @@ struct vwifi_vif {
             enum vwifi_sae_state sae_state;
             struct vwifi_sae_file *firmware;
             struct vwifi_sae_cache cache;
+            struct vwifi_pmksa_cache pmksa;
 
             /* For quickly finding the AP */
             struct vwifi_vif *ap;
@@ -2328,6 +2345,12 @@ static void vwifi_purge_filters(struct vwifi_radio *radio)
 static void vwifi_abort_scan(struct vwifi_vif *vif);
 static void vwifi_fail_connect(struct vwifi_vif *sta, int status);
 
+static void vwifi_clear_pmksas(struct vwifi_pmksa_cache *cache)
+{
+    memzero_explicit(cache->entries, sizeof(cache->entries));
+    cache->count = 0;
+}
+
 static int vwifi_ndo_stop(struct net_device *dev)
 {
     struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
@@ -2338,6 +2361,7 @@ static int vwifi_ndo_stop(struct net_device *dev)
     cancel_work_sync(&vif->cqm_work);
     cancel_delayed_work_sync(&vif->loss_work);
     cancel_delayed_work_sync(&vif->pending_work);
+    hrtimer_cancel(&vif->pmksa.timer);
     spin_lock_bh(&vif_list_lock);
     vwifi_reset_loss(vif);
     if (vif->pending_ap)
@@ -2345,6 +2369,10 @@ static int vwifi_ndo_stop(struct net_device *dev)
     if (vif->psk && vif->ap)
         vwifi_disconnect_sta(vif, WLAN_REASON_DEAUTH_LEAVING, true);
     memzero_explicit(&vif->cache, sizeof(vif->cache));
+    /* SET_PMKSA requires a running netdev and eth_mac_addr requires
+     * it down. Forget this station's keys before its MAC can change.
+     */
+    vwifi_clear_pmksas(&vif->pmksa);
     vwifi_flush_frames(vif);
     spin_unlock_bh(&vif_list_lock);
     return 0;
@@ -4626,20 +4654,136 @@ static void vwifi_cache_pmkid(struct vwifi_vif *ap,
     memcpy(ap->pmkids[0].id, id, WLAN_PMKID_LEN);
 }
 
+/* vif_list_lock serializes the timer, cfg80211 callbacks and lookups.
+ * A timer belongs to the interface, never to a slot which may have been
+ * replaced or moved since it was armed.
+ */
+static struct vwifi_pmksa *vwifi_find_pmksa(struct vwifi_pmksa_cache *cache,
+                                            const u8 *bssid)
+{
+    unsigned int i;
+
+    for (i = 0; i < cache->count; i++)
+        if (ether_addr_equal(cache->entries[i].bssid, bssid))
+            return &cache->entries[i];
+    return NULL;
+}
+
+static void vwifi_remove_pmksa(struct vwifi_pmksa_cache *cache,
+                               struct vwifi_pmksa *entry)
+{
+    struct vwifi_pmksa *last = &cache->entries[--cache->count];
+
+    if (last != entry)
+        *entry = *last;
+    memzero_explicit(last, sizeof(*last));
+}
+
+static ktime_t vwifi_expire_pmksas(struct vwifi_pmksa_cache *cache, ktime_t now)
+{
+    ktime_t next = KTIME_MAX;
+    unsigned int i = 0;
+
+    while (i < cache->count) {
+        struct vwifi_pmksa *entry = &cache->entries[i];
+
+        if (now >= entry->expires) {
+            vwifi_remove_pmksa(cache, entry);
+            cache->expired++;
+            continue;
+        }
+        next = min(next, entry->expires);
+        i++;
+    }
+    return next;
+}
+
+static enum hrtimer_restart vwifi_pmksa_timeout(struct hrtimer *timer)
+{
+    struct vwifi_pmksa_cache *cache =
+        container_of(timer, struct vwifi_pmksa_cache, timer);
+    ktime_t next;
+
+    spin_lock_bh(&vif_list_lock);
+    next = vwifi_expire_pmksas(cache, ktime_get_boottime());
+    if (next != KTIME_MAX)
+        hrtimer_start(timer, next, HRTIMER_MODE_ABS_SOFT);
+    spin_unlock_bh(&vif_list_lock);
+    return HRTIMER_NORESTART;
+}
+
+static bool vwifi_pmksa_eligible(const struct vwifi_pmksa *entry, ktime_t now)
+{
+    return now < entry->reauth && now < entry->expires;
+}
+
+static int vwifi_set_sta_pmksa(struct vwifi_pmksa_cache *cache,
+                               const struct cfg80211_pmksa *pmksa)
+{
+    ktime_t now, next, expires = KTIME_MAX, reauth = KTIME_MAX;
+    u32 lifetime = pmksa->pmk_lifetime;
+    u8 threshold = pmksa->pmk_reauth_threshold;
+    struct vwifi_pmksa *entry;
+
+    /* With a MAC selector nl80211 need not pass the SSID. */
+    if (!pmksa->bssid || !is_valid_ether_addr(pmksa->bssid) || !pmksa->pmkid ||
+        !pmksa->pmk || pmksa->pmk_len != WLAN_PMK_LEN || threshold > 100)
+        return -EINVAL;
+
+    spin_lock_bh(&vif_list_lock);
+    now = ktime_get_boottime();
+    next = vwifi_expire_pmksas(cache, now);
+    if (lifetime) {
+        expires = now + (u64) lifetime * NSEC_PER_SEC;
+        if (threshold)
+            reauth = now + (u64) lifetime * threshold * (NSEC_PER_SEC / 100);
+    }
+    entry = vwifi_find_pmksa(cache, pmksa->bssid);
+    if (!entry) {
+        if (cache->count == ARRAY_SIZE(cache->entries)) {
+            spin_unlock_bh(&vif_list_lock);
+            return -ENOSPC;
+        }
+        entry = &cache->entries[cache->count++];
+    } else if (!memcmp(entry->pmkid, pmksa->pmkid, WLAN_PMKID_LEN)) {
+        /* Reinstalling a hit supplies rounded remaining seconds and a
+         * percentage of those seconds. Never extend either deadline.
+         */
+        expires = min(expires, entry->expires);
+        reauth = min(reauth, entry->reauth);
+    }
+    ether_addr_copy(entry->bssid, pmksa->bssid);
+    memcpy(entry->pmkid, pmksa->pmkid, WLAN_PMKID_LEN);
+    memcpy(entry->pmk, pmksa->pmk, WLAN_PMK_LEN);
+    entry->lifetime = lifetime;
+    entry->threshold = threshold;
+    entry->reauth = reauth;
+    entry->expires = expires;
+    cache->sets++;
+    next = min(next, expires);
+    if (next != KTIME_MAX)
+        hrtimer_start(&cache->timer, next, HRTIMER_MODE_ABS_SOFT);
+    spin_unlock_bh(&vif_list_lock);
+    return 0;
+}
+
 static int vwifi_set_pmksa(struct wiphy *wiphy,
                            struct net_device *dev,
                            struct cfg80211_pmksa *pmksa)
 {
-    struct vwifi_vif *ap = ndev_get_vwifi_vif(dev);
+    struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
 
-    if (!vwifi_is_ap(ap) || !pmksa->bssid || !pmksa->pmkid ||
+    if (vif->wdev.iftype == NL80211_IFTYPE_STATION &&
+        !wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD))
+        return vwifi_set_sta_pmksa(&vif->pmksa, pmksa);
+    if (!vwifi_is_ap(vif) || !pmksa->bssid || !pmksa->pmkid ||
         pmksa->pmk_lifetime)
         return -EOPNOTSUPP;
-    if (!ap->ap_enabled)
+    if (!vif->ap_enabled)
         return -ENETDOWN;
 
     spin_lock_bh(&vif_list_lock);
-    vwifi_cache_pmkid(ap, pmksa->bssid, pmksa->pmkid);
+    vwifi_cache_pmkid(vif, pmksa->bssid, pmksa->pmkid);
     spin_unlock_bh(&vif_list_lock);
     return 0;
 }
@@ -4648,13 +4792,13 @@ static int vwifi_del_pmksa(struct wiphy *wiphy,
                            struct net_device *dev,
                            struct cfg80211_pmksa *pmksa)
 {
-    struct vwifi_vif *ap = ndev_get_vwifi_vif(dev);
+    struct vwifi_vif *vif = ndev_get_vwifi_vif(dev);
     unsigned int i;
     int err = -ENOENT;
 
-    if (vwifi_is_client(ap) &&
+    if (vwifi_is_client(vif) &&
         wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD)) {
-        struct vwifi_sae_cache *cache = &ap->cache;
+        struct vwifi_sae_cache *cache = &vif->cache;
 
         spin_lock_bh(&vif_list_lock);
         if (cache->expires &&
@@ -4670,17 +4814,33 @@ static int vwifi_del_pmksa(struct wiphy *wiphy,
         spin_unlock_bh(&vif_list_lock);
         return err;
     }
-    if (!vwifi_is_ap(ap) || !pmksa->bssid)
+    if (vif->wdev.iftype == NL80211_IFTYPE_STATION && pmksa->bssid) {
+        struct vwifi_pmksa_cache *cache = &vif->pmksa;
+        struct vwifi_pmksa *entry;
+
+        spin_lock_bh(&vif_list_lock);
+        vwifi_expire_pmksas(cache, ktime_get_boottime());
+        entry = vwifi_find_pmksa(cache, pmksa->bssid);
+        if (entry && (!pmksa->pmkid ||
+                      !memcmp(entry->pmkid, pmksa->pmkid, WLAN_PMKID_LEN))) {
+            vwifi_remove_pmksa(cache, entry);
+            cache->deleted++;
+        }
+        spin_unlock_bh(&vif_list_lock);
+        /* Userspace can retire a PMKSA after it expired or was replaced. */
+        return 0;
+    }
+    if (!vwifi_is_ap(vif) || !pmksa->bssid)
         return -EOPNOTSUPP;
 
     spin_lock_bh(&vif_list_lock);
-    i = vwifi_pmkid_index(ap, pmksa->bssid);
-    if (i < ap->n_pmkids &&
+    i = vwifi_pmkid_index(vif, pmksa->bssid);
+    if (i < vif->n_pmkids &&
         (!pmksa->pmkid ||
-         !memcmp(ap->pmkids[i].id, pmksa->pmkid, WLAN_PMKID_LEN))) {
-        ap->n_pmkids--;
-        memmove(ap->pmkids + i, ap->pmkids + i + 1,
-                (ap->n_pmkids - i) * sizeof(*ap->pmkids));
+         !memcmp(vif->pmkids[i].id, pmksa->pmkid, WLAN_PMKID_LEN))) {
+        vif->n_pmkids--;
+        memmove(vif->pmkids + i, vif->pmkids + i + 1,
+                (vif->n_pmkids - i) * sizeof(*vif->pmkids));
         err = 0;
     }
     spin_unlock_bh(&vif_list_lock);
@@ -4690,25 +4850,28 @@ static int vwifi_del_pmksa(struct wiphy *wiphy,
 static int vwifi_flush_pmksa(struct wiphy *wiphy, struct net_device *dev)
 {
     struct vwifi_vif *sta = ndev_get_vwifi_vif(dev);
+    bool offload =
+        wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
 
     if (!vwifi_is_client(sta) ||
-        !wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD))
+        (!offload && sta->wdev.iftype != NL80211_IFTYPE_STATION))
         return -EOPNOTSUPP;
     spin_lock_bh(&vif_list_lock);
-    memzero_explicit(&sta->cache, sizeof(sta->cache));
+    if (offload)
+        memzero_explicit(&sta->cache, sizeof(sta->cache));
+    else
+        vwifi_clear_pmksas(&sta->pmksa);
     spin_unlock_bh(&vif_list_lock);
     return 0;
 }
 
-static bool vwifi_match_pmkid(struct vwifi_vif *ap,
-                              const u8 *peer,
+static bool vwifi_match_pmkid(const u8 *pmkid,
                               const struct cfg80211_connect_params *sme)
 {
     const struct element *rsn;
-    unsigned int index = vwifi_pmkid_index(ap, peer);
     unsigned int i, count, pos = 6; /* Version and group cipher */
 
-    if (index == ap->n_pmkids || !sme->ie_len)
+    if (!sme->ie_len)
         return false;
     rsn = cfg80211_find_elem(WLAN_EID_RSN, sme->ie, sme->ie_len);
     if (!rsn)
@@ -4727,7 +4890,7 @@ static bool vwifi_match_pmkid(struct vwifi_vif *ap,
     if (pos + count * WLAN_PMKID_LEN > rsn->datalen)
         return false;
     for (i = 0; i < count; i++, pos += WLAN_PMKID_LEN)
-        if (!memcmp(ap->pmkids[index].id, rsn->data + pos, WLAN_PMKID_LEN))
+        if (!memcmp(pmkid, rsn->data + pos, WLAN_PMKID_LEN))
             return true;
     return false;
 }
@@ -5109,7 +5272,7 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
     bool sae = sme->auth_type == NL80211_AUTHTYPE_SAE;
     bool reassoc = !!sme->prev_bssid;
     bool ap_mlme;
-    bool invalid_pmkid, had_link;
+    bool invalid_pmkid = false, had_link;
     unsigned long rejoin = 0;
     unsigned int delay_ms = 0;
     u8 *ie = sme->ie_len ? kmemdup(sme->ie, sme->ie_len, GFP_KERNEL) : NULL;
@@ -5201,14 +5364,22 @@ static int vwifi_local_connect(struct vwifi_vif *sta,
         }
     }
 
-    /* A cache miss is an association rejection. Notify the station
-     * before hostapd can start the handshake with a stale identifier.
+    /* OWD chooses the PMKID and runs EAPOL. Check the station copy
+     * independently. Only the AP can reject the offered identifier.
      */
-    invalid_pmkid = (sme->auth_type == NL80211_AUTHTYPE_OPEN_SYSTEM ||
-                     sme->auth_type == NL80211_AUTHTYPE_AUTOMATIC) &&
-                    sme->crypto.n_akm_suites == 1 &&
-                    sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_SAE &&
-                    !vwifi_match_pmkid(ap, sta->ndev->dev_addr, sme);
+    if ((sme->auth_type == NL80211_AUTHTYPE_OPEN_SYSTEM ||
+         sme->auth_type == NL80211_AUTHTYPE_AUTOMATIC) &&
+        sme->crypto.n_akm_suites == 1 &&
+        sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_SAE) {
+        struct vwifi_pmksa *entry = vwifi_find_pmksa(&sta->pmksa, ap->bssid);
+        unsigned int i = vwifi_pmkid_index(ap, sta->ndev->dev_addr);
+
+        if (entry && vwifi_pmksa_eligible(entry, ktime_get_boottime()) &&
+            vwifi_match_pmkid(entry->pmkid, sme))
+            sta->pmksa.hits++;
+        invalid_pmkid =
+            i == ap->n_pmkids || !vwifi_match_pmkid(ap->pmkids[i].id, sme);
+    }
 
     /* A client can rejoin immediately after WPS. The AP may still be
      * processing the previous departure, including a DEL_STATION for
@@ -5789,6 +5960,13 @@ static void vwifi_init_vif(struct vwifi_vif *vif,
     INIT_DELAYED_WORK(&vif->roam_work, vwifi_roam_work);
     INIT_WORK(&vif->cqm_work, vwifi_cqm_work);
     INIT_DELAYED_WORK(&vif->loss_work, vwifi_loss_work);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+    hrtimer_setup(&vif->pmksa.timer, vwifi_pmksa_timeout, CLOCK_BOOTTIME,
+                  HRTIMER_MODE_ABS_SOFT);
+#else
+    hrtimer_init(&vif->pmksa.timer, CLOCK_BOOTTIME, HRTIMER_MODE_ABS_SOFT);
+    vif->pmksa.timer.function = vwifi_pmksa_timeout;
+#endif
     INIT_WORK(&vif->csa.work, vwifi_csa_work);
     vwifi_mgmt_init(&vif->mgmt, vif, &vif->wdev);
 }
@@ -5986,7 +6164,10 @@ static int vwifi_change_iface(struct wiphy *wiphy,
 
     /* cfg80211 may change roles without closing the netdev. */
     vwifi_mgmt_stop(&vif->mgmt);
+    spin_lock_bh(&vif_list_lock);
+    vwifi_clear_pmksas(&vif->pmksa);
     vif->wdev.iftype = type;
+    spin_unlock_bh(&vif_list_lock);
     if (netif_running(ndev))
         vwifi_mgmt_start(&vif->mgmt);
     return 0;
@@ -7117,6 +7298,9 @@ static int vwifi_set_capabilities(struct wiphy *wiphy, int argc, char **argv)
         wiphy->n_iface_combinations = 1;
     }
     wiphy->features |= NL80211_FEATURE_MAC_ON_CREATE | NL80211_FEATURE_SAE;
+    if ((wiphy->interface_modes & BIT(NL80211_IFTYPE_STATION)) &&
+        !wiphy_ext_feature_isset(wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD))
+        wiphy->max_num_pmkids = VWIFI_MAX_PMKIDS;
     if ((wiphy->flags & WIPHY_FLAG_HAVE_AP_SME) &&
         (wiphy->interface_modes &
          (BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_P2P_GO))))
@@ -8575,6 +8759,41 @@ static const char *vwifi_rule_phy(const struct vwifi_radio *radio)
     return radio ? wiphy_name(radio->wiphy) : "*";
 }
 
+static void vwifi_show_pmksas(struct seq_file *seq, struct vwifi_radio *radio)
+{
+    const char *phy = vwifi_rule_phy(radio);
+    struct vwifi_pmksa_cache *cache;
+    unsigned int i;
+    ktime_t now;
+
+    spin_lock_bh(&vif_list_lock);
+    if (!radio->primary ||
+        radio->primary->wdev.iftype != NL80211_IFTYPE_STATION)
+        goto out;
+    cache = &radio->primary->pmksa;
+    if (!cache->sets)
+        goto out;
+    now = ktime_get_boottime();
+    seq_printf(seq,
+               "pmksa_stats %s sets=%u hits=%u deleted=%u expired=%u "
+               "now_ms=%lld\n",
+               phy, cache->sets, cache->hits, cache->deleted, cache->expired,
+               ktime_to_ms(now));
+    for (i = 0; i < cache->count; i++) {
+        const struct vwifi_pmksa *p = &cache->entries[i];
+
+        seq_printf(seq,
+                   "pmksa %s %pM lifetime=%u threshold=%u eligible=%u "
+                   "reauth_ms=%lld expires_ms=%lld\n",
+                   phy, p->bssid, p->lifetime, p->threshold,
+                   vwifi_pmksa_eligible(p, now),
+                   p->reauth == KTIME_MAX ? 0 : ktime_to_ms(p->reauth),
+                   p->expires == KTIME_MAX ? 0 : ktime_to_ms(p->expires));
+    }
+out:
+    spin_unlock_bh(&vif_list_lock);
+}
+
 static int vwifi_control_show(struct seq_file *seq, void *unused)
 {
     struct vwifi_group *group = vwifi_group(current->nsproxy->net_ns);
@@ -8586,15 +8805,17 @@ static int vwifi_control_show(struct seq_file *seq, void *unused)
     if (!capable(CAP_NET_ADMIN))
         return -EPERM;
 
-    /* Control commands own the lists and RTNL protects wiphy names. Only
-     * the remaining counts can change during a dump, in the delivery path.
+    /* Control commands own the lists and RTNL protects wiphy names.
+     * Snapshot each station's PMKSAs under vif_list_lock.
      */
     mutex_lock(&vwifi_control_lock);
     rtnl_lock();
     list_for_each_entry (radio, &vwifi_radios, list) {
-        if (radio->group == group)
+        if (radio->group == group) {
             seq_printf(seq, "radio %s %pM\n", vwifi_rule_phy(radio),
                        radio->wiphy->perm_addr);
+            vwifi_show_pmksas(seq, radio);
+        }
     }
     list_for_each_entry (signal, &group->signals, list)
         seq_printf(seq, "signal %s %s %d\n", vwifi_rule_phy(signal->sta),
